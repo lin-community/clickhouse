@@ -1,0 +1,162 @@
+//! Pure-Lin ClickHouse HTTP client built on `grove.http` and `gzip`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import grove.err
+import grove.http as gh // WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-058
+import std.strings
+
+const CLIENT_USER_AGENT: String = "lin-clickhouse/0.1.0"
+
+/// Lightweight ClickHouse HTTP client supporting parameterized queries,
+/// bounded `JSONEachRow` / `TabSeparatedWithNamesAndTypes` parsing,
+/// gzip batch inserts, session headers, and `readonly=1` mode.
+pub struct ClickHouseClient {
+	cfg: ClickHouseConfig
+	httpClient: gh.Client
+}
+
+fun MapGroveError(e: err.GroveError) -> ClickHouseError {
+	match e.kind {
+		.Timeout => ClickHouseError.New(.Timeout, e.message)
+		.LimitExceeded => ClickHouseError.New(.LimitExceeded, e.message)
+		.InvalidInput => ClickHouseError.New(.InvalidConfig, e.message)
+		.InvalidConfig => ClickHouseError.New(.InvalidConfig, e.message)
+		.Http => ClickHouseError.New(.Http, e.message)
+		.Parse => ClickHouseError.New(.Parse, e.message)
+		.Network => ClickHouseError.New(.Io, e.message)
+		.Io => ClickHouseError.New(.Io, e.message)
+		.Tls => ClickHouseError.New(.Io, e.message)
+		_ => ClickHouseError.New(.Io, e.message)
+	}
+}
+
+fun ApplySessionHeaders(builder: gh.RequestBuilder, cfg: ClickHouseConfig) -> gh.RequestBuilder {
+	var b = builder
+	if cfg.database.Len() > 0 {
+		b = b.Header("X-ClickHouse-Database", cfg.database)
+	}
+	if cfg.user.Len() > 0 {
+		b = b.Header("X-ClickHouse-User", cfg.user)
+	}
+	if cfg.password.Len() > 0 {
+		b = b.Header("X-ClickHouse-Key", cfg.password)
+	}
+	if !cfg.useGzip {
+		b = b.Header("Accept-Encoding", "identity")
+	}
+	b
+}
+
+def ClickHouseClient {
+	/// Constructs a new `ClickHouseClient` after validating `cfg`.
+	///
+	/// Only `http://` and `https://` URLs are allowed, and CR/LF/NUL bytes in
+	/// credentials or session identifiers are rejected.
+	pub fun New(cfg: ClickHouseConfig) -> ClickHouseClient ! ClickHouseError {
+		match ValidateConfig(cfg) {
+			.Ok(_) => .()
+			.Err(e) => return .Err(e)
+		}
+		var normalized = cfg
+		normalized.baseUrl = NormalizeBaseUrl(cfg.baseUrl)
+		let opts = gh.ClientOptions{
+			baseUrl: normalized.baseUrl
+			userAgent: CLIENT_USER_AGENT
+			connectTimeoutMs: normalized.timeoutMs
+			ioTimeoutMs: normalized.timeoutMs
+			maxResponseBytes: normalized.maxResponseBytes
+			autoDecompress: normalized.useGzip
+			followRedirects: false
+			maxRetries: 0
+		}
+		let hc = match gh.Client.New(opts) {
+			.Ok(c) => c
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		.Ok(ClickHouseClient{ cfg: normalized; httpClient: hc })
+	}
+
+	/// Closes idle pooled HTTP keep-alive connections owned by this client.
+	pub fun Close(self) {
+		self.httpClient.CloseIdleConnections()
+	}
+
+	/// Sends `GET /ping` and succeeds on HTTP 200.
+	pub fun Ping(self) -> Unit ! ClickHouseError {
+		let target = BuildPingUrl(self.cfg.baseUrl)
+		let req = ApplySessionHeaders(self.httpClient.Request("GET", target), self.cfg)
+		let resp = match req.Send() {
+			.Ok(r) => r
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		if !resp.Ok() { return .Err(ParseClickHouseError(resp.status, resp.Text())) }
+		.Ok(.())
+	}
+
+	/// Executes a parameterized SQL query and parses the response as bounded `JSONEachRow`.
+	pub fun QueryJsonEachRow(self, sql: String, params: Map[String, String]) -> List[String] ! ClickHouseError {
+		if sql.Trim().Len() == 0 {
+			return .Err(ClickHouseError.New(.InvalidConfig, "SQL query must not be empty"))
+		}
+		let url = match BuildQueryUrl(self.cfg.baseUrl, params, self.cfg.readonly, self.cfg.sessionId) {
+			.Ok(u) => u
+			.Err(e) => return .Err(e)
+		}
+		let formatted = EnsureFormat(sql, "JSONEachRow")
+		let req = ApplySessionHeaders(self.httpClient.Request("POST", url), self.cfg).TextBody(formatted)
+		let resp = match req.Send() {
+			.Ok(r) => r
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		if !resp.Ok() { return .Err(ParseClickHouseError(resp.status, resp.Text())) }
+		ParseJsonEachRow(resp.Text(), self.cfg.maxResponseBytes)
+	}
+
+	/// Executes a parameterized SQL query and parses `TabSeparatedWithNamesAndTypes` into `ChResult`.
+	pub fun QueryTsv(self, sql: String, params: Map[String, String]) -> ChResult ! ClickHouseError {
+		if sql.Trim().Len() == 0 {
+			return .Err(ClickHouseError.New(.InvalidConfig, "SQL query must not be empty"))
+		}
+		let url = match BuildQueryUrl(self.cfg.baseUrl, params, self.cfg.readonly, self.cfg.sessionId) {
+			.Ok(u) => u
+			.Err(e) => return .Err(e)
+		}
+		let formatted = EnsureFormat(sql, "TabSeparatedWithNamesAndTypes")
+		let req = ApplySessionHeaders(self.httpClient.Request("POST", url), self.cfg).TextBody(formatted)
+		let resp = match req.Send() {
+			.Ok(r) => r
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		if !resp.Ok() { return .Err(ParseClickHouseError(resp.status, resp.Text())) }
+		ParseTsvWithNamesAndTypes(resp.Text(), self.cfg.maxResponseBytes)
+	}
+
+	/// Inserts JSON object rows into `table` using `FORMAT JSONEachRow`,
+	/// compressing the payload with gzip when `cfg.useGzip` is `true`.
+	pub fun InsertJsonEachRow(self, table: String, rowsJson: List[String]) -> Unit ! ClickHouseError {
+		if self.cfg.readonly {
+			return .Err(ClickHouseError.New(.InvalidConfig, "cannot execute InsertJsonEachRow in readonly mode"))
+		}
+		let url = match BuildInsertUrl(self.cfg.baseUrl, table, self.cfg.sessionId) {
+			.Ok(u) => u
+			.Err(e) => return .Err(e)
+		}
+		if rowsJson.Len() == 0 { return .Ok(.()) }
+		let payload = match EncodeJsonEachRowBatch(rowsJson, self.cfg.useGzip) {
+			.Ok(b) => b
+			.Err(e) => return .Err(e)
+		}
+		var req = ApplySessionHeaders(self.httpClient.Request("POST", url), self.cfg)
+		if self.cfg.useGzip {
+			req = req.Header("Content-Encoding", "gzip")
+		}
+		req = req.BytesBody("application/x-ndjson", payload)
+		let resp = match req.Send() {
+			.Ok(r) => r
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		if !resp.Ok() { return .Err(ParseClickHouseError(resp.status, resp.Text())) }
+		.Ok(.())
+	}
+}

@@ -1,0 +1,517 @@
+//! Sans-IO codecs for ClickHouse `JSONEachRow`, `TabSeparatedWithNamesAndTypes`,
+//! gzip batch insert encoding, SQL format suffixing, and server error parsing.
+
+import gzip
+import std.json
+import std.strings
+
+const MAX_ERROR_MESSAGE_BYTES: I64 = 1024
+const JSON_HEX_LOWER: Slice[U8] = b"0123456789abcdef"
+
+@NoGC
+fun IsWsByte(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+@NoGC
+fun IsDigitByte(b: U8) -> Bool {
+	b >= b'0' && b <= b'9'
+}
+
+fun TrimRange(bs: Slice[U8], start: I64, endExclusive: I64) -> struct(I64, I64) {
+	var s = start
+	var e = endExclusive
+	for s < e && IsWsByte(bs[s]) {
+		s += 1
+	}
+	for e > s && IsWsByte(bs[e - 1]) {
+		e -= 1
+	}
+	.(s, e)
+}
+
+fun MatchAsciiTailIgnoreCase(bs: Slice[U8], endExclusive: I64, lowerPattern: Slice[U8]) -> Bool {
+	let plen = lowerPattern.Len()
+	if endExclusive < plen { return false }
+	let start = endExclusive - plen
+	var i: I64 = 0
+	for i < plen {
+		let c = bs[start + i]
+		let lc = if c >= b'A' && c <= b'Z' { c | 0x20 as U8 } else { c }
+		if lc != lowerPattern[i] { return false }
+		i += 1
+	}
+	true
+}
+
+/// Ensures `sql` ends with `FORMAT <formatName>`, stripping a single trailing `;`
+/// and avoiding duplicate `FORMAT` clauses when the exact suffix is already present.
+pub fun EnsureFormat(sql: String, formatName: String) -> String {
+	let bs = sql.Bytes()
+	let trimmed = TrimRange(bs, 0, bs.Len())
+	var end = trimmed.1
+	if end > trimmed.0 && bs[end - 1] == b';' {
+		let beforeSemi = TrimRange(bs, trimmed.0, end - 1)
+		end = beforeSemi.1
+	}
+	let core = bs[trimmed.0..end]
+	let fmtLower = formatName.ToAsciiLower().Bytes()
+	if MatchAsciiTailIgnoreCase(core, core.Len(), fmtLower) {
+		let beforeFmt = TrimRange(core, 0, core.Len() - fmtLower.Len())
+		if MatchAsciiTailIgnoreCase(core, beforeFmt.1, b"format") {
+			let kwStart = beforeFmt.1 - 6
+			if kwStart == 0 || IsWsByte(core[kwStart - 1]) { return String.FromBytes(core) }
+		}
+	}
+	let sb = StringBuilder.WithCapacity(core.Len() + formatName.Len() + 10)
+	sb.Append(String.FromBytes(core))
+	sb.Append("\nFORMAT ")
+	sb.Append(formatName)
+	sb.Build()
+}
+
+/// Validates that `row` is a strict RFC 8259 JSON object (`{...}`) within `DEFAULT_MAX_JSON_DEPTH`.
+fun ValidateJsonObject(row: String, invalidKind: ClickHouseErrorKind) -> Unit ! ClickHouseError {
+	let opts = json.ParseOptions{ allowDuplicateKeys: false; maxDepth: DEFAULT_MAX_JSON_DEPTH }
+	match json.ParseWith(row, opts) {
+		.Ok(v) => {
+			match v {
+				.Obj(_) => .Ok(.())
+				_ => .Err(ClickHouseError.New(invalidKind, "JSONEachRow line must be a JSON object"))
+			}
+		}
+		.Err(e) => {
+			let kind: ClickHouseErrorKind = match e.kind {
+				.MaxDepthExceeded => .LimitExceeded
+				_ => invalidKind
+			}
+			.Err(ClickHouseError.New(kind, e.message))
+		}
+	}
+}
+
+/// Parses a bounded ClickHouse `JSONEachRow` response body into validated JSON object strings.
+/// Supports both LF and CRLF line endings and skips blank lines.
+pub fun ParseJsonEachRow(body: String, maxBytes: I64) -> List[String] ! ClickHouseError {
+	if maxBytes <= 0 {
+		return .Err(ClickHouseError.New(.InvalidConfig, "maxBytes must be > 0"))
+	}
+	let bs = body.Bytes()
+	if bs.Len() > maxBytes {
+		return .Err(ClickHouseError.New(.LimitExceeded, "JSONEachRow response exceeds maxResponseBytes limit"))
+	}
+	let rows: List[String] = []
+	var lineStart: I64 = 0
+	var i: I64 = 0
+	let n = bs.Len()
+	for i <= n {
+		if i == n || bs[i] == b'\n' {
+			let tr = TrimRange(bs, lineStart, i)
+			if tr.0 < tr.1 {
+				if rows.Len() >= DEFAULT_MAX_ROWS {
+					return .Err(ClickHouseError.New(.LimitExceeded, "JSONEachRow row count exceeds limit"))
+				}
+				let rowStr = String.FromBytes(bs[tr.0..tr.1])
+				match ValidateJsonObject(rowStr, .Parse) {
+					.Ok(_) => .()
+					.Err(e) => return .Err(e)
+				}
+				rows.Push(rowStr)
+			}
+			lineStart = i + 1
+		}
+		i += 1
+	}
+	.Ok(rows)
+}
+
+/// Encodes `rowsJson` as newline-delimited `JSONEachRow`, optionally compressed with gzip.
+/// Rejects rows containing CR, LF, or NUL bytes to prevent NDJSON line-splitting injection.
+pub fun EncodeJsonEachRowBatch(rowsJson: List[String], useGzip: Bool) -> List[U8] ! ClickHouseError {
+	var totalBytes: I64 = 0
+	let trimmedRows = List[String].WithCapacity(rowsJson.Len())
+	var i: I64 = 0
+	for i < rowsJson.Len() {
+		let bs = rowsJson[i].Bytes()
+		let tr = TrimRange(bs, 0, bs.Len())
+		if tr.0 >= tr.1 {
+			return .Err(ClickHouseError.New(.InvalidConfig, "JSONEachRow row must not be empty"))
+		}
+		var j: I64 = 0
+		for j < bs.Len() {
+			let b = bs[j]
+			if b == b'\r' || b == b'\n' || b == 0 as U8 {
+				return .Err(ClickHouseError.New(.InvalidConfig, "JSONEachRow row must not contain CR, LF, or NUL"))
+			}
+			j += 1
+		}
+		let rowStr = String.FromBytes(bs[tr.0..tr.1])
+		match ValidateJsonObject(rowStr, .Parse) {
+			.Ok(_) => .()
+			.Err(e) => return .Err(e)
+		}
+		trimmedRows.Push(rowStr)
+		totalBytes += rowStr.Len() + 1
+		i += 1
+	}
+	let raw = List[U8].WithCapacity(totalBytes)
+	i = 0
+	for i < trimmedRows.Len() {
+		raw.AppendSlice(trimmedRows[i].Bytes())
+		raw.Push(b'\n')
+		i += 1
+	}
+	if useGzip {
+		.Ok(gzip.GzipCompress(raw))
+	} else {
+		.Ok(raw)
+	}
+}
+
+// --- TSV (TabSeparatedWithNamesAndTypes) parser ---
+
+/// Unescapes a single ClickHouse TabSeparated field value.
+pub fun UnescapeTsvField(raw: Slice[U8]) -> String ! ClickHouseError {
+	var hasBackslash = false
+	var i: I64 = 0
+	for i < raw.Len() {
+		if raw[i] == b'\\' {
+			hasBackslash = true
+			break
+		}
+		i += 1
+	}
+	if !hasBackslash { return .Ok(String.FromBytes(raw)) }
+	let out = List[U8].WithCapacity(raw.Len())
+	i = 0
+	for i < raw.Len() {
+		let b = raw[i]
+		if b == b'\\' {
+			i += 1
+			if i >= raw.Len() {
+				return .Err(ClickHouseError.New(.Parse, "trailing backslash in TSV field"))
+			}
+			let esc = raw[i]
+			if esc == b'b' {
+				out.Push(0x08 as U8)
+			} else if esc == b'f' {
+				out.Push(0x0C as U8)
+			} else if esc == b'r' {
+				out.Push(b'\r')
+			} else if esc == b'n' {
+				out.Push(b'\n')
+			} else if esc == b't' {
+				out.Push(b'\t')
+			} else if esc == b'0' {
+				out.Push(0 as U8)
+			} else if esc == b'\'' {
+				out.Push(b'\'')
+			} else if esc == b'\\' {
+				out.Push(b'\\')
+			} else {
+				out.Push(esc)
+			}
+		} else {
+			out.Push(b)
+		}
+		i += 1
+	}
+	.Ok(String.FromBytes(out.AsSlice()))
+}
+
+fun AppendJsonEscaped(sb: StringBuilder, s: String) {
+	sb.AppendByte(b'"')
+	let bs = s.Bytes()
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b == b'"' || b == b'\\' || b < 0x20 as U8 {
+			if i > segStart {
+				sb.Append(String.FromBytes(bs[segStart..i]))
+			}
+			if b == b'"' {
+				sb.Append("\\\"")
+			} else if b == b'\\' {
+				sb.Append("\\\\")
+			} else if b == 0x08 as U8 {
+				sb.Append("\\b")
+			} else if b == 0x0C as U8 {
+				sb.Append("\\f")
+			} else if b == b'\n' {
+				sb.Append("\\n")
+			} else if b == b'\r' {
+				sb.Append("\\r")
+			} else if b == b'\t' {
+				sb.Append("\\t")
+			} else {
+				sb.Append("\\u00")
+				sb.AppendByte(JSON_HEX_LOWER[(b >> 4) as I64])
+				sb.AppendByte(JSON_HEX_LOWER[(b & 0x0F as U8) as I64])
+			}
+			segStart = i + 1
+		}
+		i += 1
+	}
+	if bs.Len() > segStart {
+		sb.Append(String.FromBytes(bs[segStart..bs.Len()]))
+	}
+	sb.AppendByte(b'"')
+}
+
+fun UnwrapChType(colType: String) -> String {
+	var t = colType.Trim()
+	for true {
+		if t.StartsWith("Nullable(") && t.EndsWith(")") {
+			t = String.FromBytes(t.Bytes()[9..t.Len() - 1]).Trim()
+		} else if t.StartsWith("LowCardinality(") && t.EndsWith(")") {
+			t = String.FromBytes(t.Bytes()[15..t.Len() - 1]).Trim()
+		} else {
+			break
+		}
+	}
+	t
+}
+
+@NoGC
+fun IsValidJsonNumberSlice(raw: Slice[U8]) -> Bool {
+	let n = raw.Len()
+	if n == 0 { return false }
+	var i: I64 = 0
+	if raw[i] == b'-' {
+		i += 1
+		if i >= n { return false }
+	}
+	if raw[i] == b'0' {
+		i += 1
+	} else if raw[i] >= b'1' && raw[i] <= b'9' {
+		i += 1
+		for i < n && IsDigitByte(raw[i]) {
+			i += 1
+		}
+	} else {
+		return false
+	}
+	if i < n && raw[i] == b'.' {
+		i += 1
+		if i >= n || !IsDigitByte(raw[i]) { return false }
+		for i < n && IsDigitByte(raw[i]) {
+			i += 1
+		}
+	}
+	if i < n && (raw[i] == b'e' || raw[i] == b'E') {
+		i += 1
+		if i < n && (raw[i] == b'+' || raw[i] == b'-') {
+			i += 1
+		}
+		if i >= n || !IsDigitByte(raw[i]) { return false }
+		for i < n && IsDigitByte(raw[i]) {
+			i += 1
+		}
+	}
+	i == n
+}
+
+fun IsChNumericType(baseType: String) -> Bool {
+	baseType == "Int8" || baseType == "Int16" || baseType == "Int32" || baseType == "Int64" || baseType == "UInt8" || baseType == "UInt16" || baseType == "UInt32" || baseType == "UInt64" || baseType == "Float32" || baseType == "Float64" || baseType.StartsWith("Decimal")
+}
+
+fun AppendTsvCellJson(sb: StringBuilder, raw: Slice[U8], baseType: String) -> Unit ! ClickHouseError {
+	if raw.Len() == 2 && raw[0] == b'\\' && raw[1] == b'N' {
+		sb.Append("null")
+		return .Ok(.())
+	}
+	if baseType == "Bool" {
+		if raw.Len() == 4 && raw[0] == b't' && raw[1] == b'r' && raw[2] == b'u' && raw[3] == b'e' || raw.Len() == 1 && raw[0] == b'1' {
+			sb.Append("true")
+			return .Ok(.())
+		}
+		if raw.Len() == 5 && raw[0] == b'f' && raw[1] == b'a' && raw[2] == b'l' && raw[3] == b's' && raw[4] == b'e' || raw.Len() == 1 && raw[0] == b'0' {
+			sb.Append("false")
+			return .Ok(.())
+		}
+	}
+	if IsChNumericType(baseType) && IsValidJsonNumberSlice(raw) {
+		sb.Append(String.FromBytes(raw))
+		return .Ok(.())
+	}
+	let decoded = match UnescapeTsvField(raw) {
+		.Ok(s) => s
+		.Err(e) => return .Err(e)
+	}
+	AppendJsonEscaped(sb, decoded)
+	.Ok(.())
+}
+
+fun StripTrailingCr(bs: Slice[U8], start: I64, endExclusive: I64) -> I64 {
+	if endExclusive > start && bs[endExclusive - 1] == b'\r' {
+		endExclusive - 1
+	} else {
+		endExclusive
+	}
+}
+
+fun SplitTsvHeaderLine(bs: Slice[U8], start: I64, endExclusive: I64) -> List[String] ! ClickHouseError {
+	let cols: List[String] = []
+	var cellStart = start
+	var i = start
+	for i <= endExclusive {
+		if i == endExclusive || bs[i] == b'\t' {
+			if cols.Len() >= DEFAULT_MAX_COLUMNS {
+				return .Err(ClickHouseError.New(.LimitExceeded, "TSV column count exceeds limit"))
+			}
+			let name = match UnescapeTsvField(bs[cellStart..i]) {
+				.Ok(s) => s
+				.Err(e) => return .Err(e)
+			}
+			cols.Push(name)
+			cellStart = i + 1
+		}
+		i += 1
+	}
+	.Ok(cols)
+}
+
+/// Parses a bounded ClickHouse `TabSeparatedWithNamesAndTypes` response into `ChResult`.
+/// Row values are converted into JSON object strings matching `columns` and `types`.
+pub fun ParseTsvWithNamesAndTypes(body: String, maxBytes: I64) -> ChResult ! ClickHouseError {
+	if maxBytes <= 0 {
+		return .Err(ClickHouseError.New(.InvalidConfig, "maxBytes must be > 0"))
+	}
+	let bs = body.Bytes()
+	if bs.Len() > maxBytes {
+		return .Err(ClickHouseError.New(.LimitExceeded, "TSV response exceeds maxResponseBytes limit"))
+	}
+	if bs.Len() == 0 {
+		return .Err(ClickHouseError.New(.Parse, "empty TSV response: missing names and types headers"))
+	}
+
+	var nl1: I64 = -1
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] == b'\n' {
+			nl1 = i
+			break
+		}
+		i += 1
+	}
+	if nl1 < 0 {
+		return .Err(ClickHouseError.New(.Parse, "TSV response missing types header line"))
+	}
+	let line1End = StripTrailingCr(bs, 0, nl1)
+	if line1End == 0 {
+		return .Err(ClickHouseError.New(.Parse, "TSV response has empty column names line"))
+	}
+	let columns = match SplitTsvHeaderLine(bs, 0, line1End) {
+		.Ok(c) => c
+		.Err(e) => return .Err(e)
+	}
+
+	let line2Start = nl1 + 1
+	var nl2 = bs.Len()
+	i = line2Start
+	for i < bs.Len() {
+		if bs[i] == b'\n' {
+			nl2 = i
+			break
+		}
+		i += 1
+	}
+	let line2End = StripTrailingCr(bs, line2Start, nl2)
+	if line2End == line2Start {
+		return .Err(ClickHouseError.New(.Parse, "TSV response has empty column types line"))
+	}
+	let types = match SplitTsvHeaderLine(bs, line2Start, line2End) {
+		.Ok(t) => t
+		.Err(e) => return .Err(e)
+	}
+	if columns.Len() != types.Len() {
+		return .Err(ClickHouseError.New(.Parse, "TSV column names and types count mismatch"))
+	}
+
+	let colCount = columns.Len()
+	let baseTypes = List[String].WithCapacity(colCount)
+	var ci: I64 = 0
+	for ci < colCount {
+		baseTypes.Push(UnwrapChType(types[ci]))
+		ci += 1
+	}
+
+	let rowsJson: List[String] = []
+	var lineStart = if nl2 < bs.Len() { nl2 + 1 } else { bs.Len() }
+	let n = bs.Len()
+	i = lineStart
+	for i <= n {
+		if i == n || bs[i] == b'\n' {
+			let lineEnd = StripTrailingCr(bs, lineStart, i)
+			if lineEnd > lineStart {
+				if rowsJson.Len() >= DEFAULT_MAX_ROWS {
+					return .Err(ClickHouseError.New(.LimitExceeded, "TSV row count exceeds limit"))
+				}
+				let sb = StringBuilder.WithCapacity(lineEnd - lineStart + colCount * 8 + 2)
+				sb.AppendByte(b'{')
+				var colIdx: I64 = 0
+				var cellStart = lineStart
+				var j = lineStart
+				for j <= lineEnd {
+					if j == lineEnd || bs[j] == b'\t' {
+						if colIdx >= colCount {
+							return .Err(ClickHouseError.New(.Parse, "TSV row has more columns than header"))
+						}
+						if colIdx > 0 {
+							sb.AppendByte(b',')
+						}
+						AppendJsonEscaped(sb, columns[colIdx])
+						sb.AppendByte(b':')
+						match AppendTsvCellJson(sb, bs[cellStart..j], baseTypes[colIdx]) {
+							.Ok(_) => .()
+							.Err(e) => return .Err(e)
+						}
+						colIdx += 1
+						cellStart = j + 1
+					}
+					j += 1
+				}
+				if colIdx != colCount {
+					return .Err(ClickHouseError.New(.Parse, "TSV row has fewer columns than header"))
+				}
+				sb.AppendByte(b'}')
+				rowsJson.Push(sb.Build())
+			}
+			lineStart = i + 1
+		}
+		i += 1
+	}
+
+	.Ok(ChResult{ columns: columns; types: types; rowsJson: rowsJson })
+}
+
+/// Parses a ClickHouse HTTP error response into a structured `ClickHouseError`,
+/// extracting `Code: <N>` when present and bounding the returned message length.
+pub fun ParseClickHouseError(status: I64, body: String) -> ClickHouseError {
+	let trimmed = body.Trim()
+	let bs = trimmed.Bytes()
+	var code: I64 = 0
+	if bs.Len() >= 6 && bs[0] == b'C' && bs[1] == b'o' && bs[2] == b'd' && bs[3] == b'e' && bs[4] == b':' && bs[5] == b' ' {
+		var idx: I64 = 6
+		for idx < bs.Len() && IsDigitByte(bs[idx]) {
+			code = code * 10 + (bs[idx] - b'0') as I64
+			idx += 1
+		}
+	}
+	let msg = if bs.Len() > MAX_ERROR_MESSAGE_BYTES {
+		String.FromBytes(bs[0..MAX_ERROR_MESSAGE_BYTES]) + "..."
+	} else if bs.Len() == 0 {
+		"HTTP status " + status.ToString()
+	} else {
+		trimmed
+	}
+	let kind: ClickHouseErrorKind = if status == 408 || status == 504 {
+		.Timeout
+	} else if code > 0 || trimmed.Contains("DB::Exception") {
+		.Query
+	} else {
+		.Http
+	}
+	ClickHouseError.WithCode(kind, code, status, msg)
+}

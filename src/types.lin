@@ -1,0 +1,370 @@
+//! Configuration, result types, input validation, and URL builders for ClickHouse HTTP API.
+
+/// Default maximum response body size in bytes (32 MiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: I64 = 33554432
+
+/// Default maximum number of rows accepted when parsing a single response.
+pub const DEFAULT_MAX_ROWS: I64 = 1000000
+
+/// Default maximum number of columns accepted in a TSV response.
+pub const DEFAULT_MAX_COLUMNS: I64 = 10000
+
+/// Default maximum JSON nesting depth when validating `JSONEachRow` payloads.
+pub const DEFAULT_MAX_JSON_DEPTH: I64 = 128
+
+const HEX_UPPER: Slice[U8] = b"0123456789ABCDEF"
+
+/// Configuration for `ClickHouseClient`.
+pub struct ClickHouseConfig {
+	pub baseUrl: String
+	pub database: String = "default"
+	pub user: String = "default"
+	pub password: String = ""
+	pub useGzip: Bool = true
+	pub timeoutMs: I64 = 15000
+	pub maxResponseBytes: I64 = 33554432
+	pub readonly: Bool = false
+	pub sessionId: String = ""
+}
+
+/// Result returned by `QueryTsv` (`TabSeparatedWithNamesAndTypes`).
+pub struct ChResult {
+	pub columns: List[String]
+	pub types: List[String]
+	pub rowsJson: List[String]
+}
+
+/// Returns `true` when `s` contains no CR (`\r`), LF (`\n`), or NUL (`\0`) bytes.
+pub fun ValidateHeaderSafe(s: String) -> Bool {
+	let bs = s.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b == b'\r' || b == b'\n' || b == 0 as U8 { return false }
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun IsAsciiAlpha(b: U8) -> Bool {
+	b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z'
+}
+
+@NoGC
+fun IsAsciiDigit(b: U8) -> Bool {
+	b >= b'0' && b <= b'9'
+}
+
+@NoGC
+fun IsUnreservedUrlByte(b: U8) -> Bool {
+	IsAsciiAlpha(b) || IsAsciiDigit(b) || b == b'-' || b == b'_' || b == b'.' || b == b'~'
+}
+
+/// Validates a ClickHouse table identifier against `[A-Za-z_][A-Za-z0-9_.]{0,127}`
+/// and rejects consecutive dots (`..`) or trailing dots (`.`).
+pub fun ValidateTableName(table: String) -> Bool {
+	let bs = table.Bytes()
+	let n = bs.Len()
+	if n == 0 || n > 128 { return false }
+	let first = bs[0]
+	if !IsAsciiAlpha(first) && first != b'_' { return false }
+	if bs[n - 1] == b'.' { return false }
+	var prevDot = false
+	var i: I64 = 1
+	for i < n {
+		let b = bs[i]
+		if b == b'.' {
+			if prevDot { return false }
+			prevDot = true
+		} else if IsAsciiAlpha(b) || IsAsciiDigit(b) || b == b'_' {
+			prevDot = false
+		} else {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Validates a ClickHouse query parameter name against `[A-Za-z_][A-Za-z0-9_]{0,63}`.
+pub fun ValidateParamName(name: String) -> Bool {
+	let bs = name.Bytes()
+	let n = bs.Len()
+	if n == 0 || n > 64 { return false }
+	let first = bs[0]
+	if !IsAsciiAlpha(first) && first != b'_' { return false }
+	var i: I64 = 1
+	for i < n {
+		let b = bs[i]
+		if !IsAsciiAlpha(b) && !IsAsciiDigit(b) && b != b'_' { return false }
+		i += 1
+	}
+	true
+}
+
+/// Normalizes a `baseUrl` by removing trailing `/` characters.
+pub fun NormalizeBaseUrl(baseUrl: String) -> String {
+	let bs = baseUrl.Bytes()
+	var end = bs.Len()
+	for end > 0 && bs[end - 1] == b'/' {
+		end -= 1
+	}
+	if end == bs.Len() {
+		baseUrl
+	} else {
+		String.FromBytes(bs[0..end])
+	}
+}
+
+fun HasHttpScheme(bs: Slice[U8]) -> I64 {
+	if bs.Len() >= 7 {
+		let c0 = bs[0] | 0x20 as U8
+		let c1 = bs[1] | 0x20 as U8
+		let c2 = bs[2] | 0x20 as U8
+		let c3 = bs[3] | 0x20 as U8
+		if c0 == b'h' && c1 == b't' && c2 == b't' && c3 == b'p' {
+			if bs[4] == b':' && bs[5] == b'/' && bs[6] == b'/' { return 7 }
+			if bs.Len() >= 8 && bs[4] | 0x20 as U8 == b's' && bs[5] == b':' && bs[6] == b'/' && bs[7] == b'/' {
+				return 8
+			}
+		}
+	}
+	0
+}
+
+fun ValidateAuthority(authority: Slice[U8]) -> Bool {
+	if authority.Len() == 0 { return false }
+	var hostEnd = authority.Len()
+	var i: I64 = 0
+	if authority[0] == b'[' {
+		var closeIdx: I64 = -1
+		i = 1
+		for i < authority.Len() {
+			if authority[i] == b']' {
+				closeIdx = i
+				break
+			}
+			i += 1
+		}
+		if closeIdx <= 1 { return false }
+		if closeIdx + 1 < authority.Len() {
+			if authority[closeIdx + 1] != b':' { return false }
+			hostEnd = closeIdx + 1
+		} else {
+			return true
+		}
+	} else {
+		var colonIdx: I64 = -1
+		for i < authority.Len() {
+			if authority[i] == b'@' { return false }
+			if authority[i] == b':' {
+				if colonIdx >= 0 { return false }
+				colonIdx = i
+			}
+			i += 1
+		}
+		if colonIdx >= 0 {
+			if colonIdx == 0 { return false }
+			hostEnd = colonIdx
+		} else {
+			return true
+		}
+	}
+	let portSlice = authority[hostEnd + 1..authority.Len()]
+	if portSlice.Len() == 0 || portSlice.Len() > 5 { return false }
+	var port: I64 = 0
+	var p: I64 = 0
+	for p < portSlice.Len() {
+		let d = portSlice[p]
+		if !IsAsciiDigit(d) { return false }
+		port = port * 10 + (d - b'0') as I64
+		p += 1
+	}
+	port >= 1 && port <= 65535
+}
+
+/// Validates `baseUrl` strictly: only `http://` or `https://`, non-empty host, valid port,
+/// no query/fragment, and no control bytes or whitespace.
+pub fun ValidateBaseUrl(baseUrl: String) -> Unit ! ClickHouseError {
+	let bs = baseUrl.Bytes()
+	if bs.Len() == 0 {
+		return .Err(ClickHouseError.New(.InvalidConfig, "baseUrl must not be empty"))
+	}
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b <= 0x20 as U8 || b == 0x7F as U8 {
+			return .Err(ClickHouseError.New(.InvalidConfig, "baseUrl contains control characters or whitespace"))
+		}
+		if b == b'?' || b == b'#' {
+			return .Err(ClickHouseError.New(.InvalidConfig, "baseUrl must not contain query string or fragment"))
+		}
+		i += 1
+	}
+	let schemeLen = HasHttpScheme(bs)
+	if schemeLen == 0 {
+		return .Err(ClickHouseError.New(.InvalidConfig, "baseUrl must use http:// or https:// scheme"))
+	}
+	var authEnd = bs.Len()
+	i = schemeLen
+	for i < bs.Len() {
+		if bs[i] == b'/' {
+			authEnd = i
+			break
+		}
+		i += 1
+	}
+	if !ValidateAuthority(bs[schemeLen..authEnd]) {
+		return .Err(ClickHouseError.New(.InvalidConfig, "baseUrl contains invalid host or port"))
+	}
+	.Ok(.())
+}
+
+/// Validates all fields of `ClickHouseConfig`.
+pub fun ValidateConfig(cfg: ClickHouseConfig) -> Unit ! ClickHouseError {
+	match ValidateBaseUrl(cfg.baseUrl) {
+		.Ok(_) => .()
+		.Err(e) => return .Err(e)
+	}
+	if !ValidateHeaderSafe(cfg.database) {
+		return .Err(ClickHouseError.New(.InvalidConfig, "database contains invalid control bytes (CR/LF/NUL)"))
+	}
+	if !ValidateHeaderSafe(cfg.user) {
+		return .Err(ClickHouseError.New(.InvalidConfig, "user contains invalid control bytes (CR/LF/NUL)"))
+	}
+	if !ValidateHeaderSafe(cfg.password) {
+		return .Err(ClickHouseError.New(.InvalidConfig, "password contains invalid control bytes (CR/LF/NUL)"))
+	}
+	if !ValidateHeaderSafe(cfg.sessionId) {
+		return .Err(ClickHouseError.New(.InvalidConfig, "sessionId contains invalid control bytes (CR/LF/NUL)"))
+	}
+	if cfg.timeoutMs <= 0 {
+		return .Err(ClickHouseError.New(.InvalidConfig, "timeoutMs must be > 0"))
+	}
+	if cfg.maxResponseBytes <= 0 {
+		return .Err(ClickHouseError.New(.InvalidConfig, "maxResponseBytes must be > 0"))
+	}
+	.Ok(.())
+}
+
+/// Percent-encodes a UTF-8 string according to RFC 3986 unreserved characters.
+pub fun UrlEncodeComponent(s: String) -> String {
+	let bs = s.Bytes()
+	var needsEncode = false
+	var i: I64 = 0
+	for i < bs.Len() {
+		if !IsUnreservedUrlByte(bs[i]) {
+			needsEncode = true
+			break
+		}
+		i += 1
+	}
+	if !needsEncode { return s }
+	let sb = StringBuilder.WithCapacity(bs.Len() + 16)
+	i = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if IsUnreservedUrlByte(b) {
+			sb.AppendByte(b)
+		} else {
+			sb.AppendByte(b'%')
+			sb.AppendByte(HEX_UPPER[(b >> 4) as I64])
+			sb.AppendByte(HEX_UPPER[(b & 0x0F as U8) as I64])
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Appends RFC 3986 percent-encoded bytes directly into an existing `StringBuilder`.
+fun AppendUrlEncoded(sb: StringBuilder, s: String) {
+	let bs = s.Bytes()
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if !IsUnreservedUrlByte(b) {
+			if i > segStart {
+				sb.Append(String.FromBytes(bs[segStart..i]))
+			}
+			sb.AppendByte(b'%')
+			sb.AppendByte(HEX_UPPER[(b >> 4) as I64])
+			sb.AppendByte(HEX_UPPER[(b & 0x0F as U8) as I64])
+			segStart = i + 1
+		}
+		i += 1
+	}
+	if bs.Len() > segStart {
+		sb.Append(String.FromBytes(bs[segStart..bs.Len()]))
+	}
+}
+
+/// Builds a ClickHouse query URL with validated `param_<name>=<encoded>` bindings,
+/// optional `readonly=1`, and optional `session_id=<encoded>`.
+pub fun BuildQueryUrl(baseUrl: String, params: Map[String, String], readonly: Bool, sessionId: String) -> String ! ClickHouseError {
+	let norm = NormalizeBaseUrl(baseUrl)
+	let sb = StringBuilder.WithCapacity(norm.Len() + 64)
+	sb.Append(norm)
+	sb.AppendByte(b'/')
+	var hasQuery = false
+	if readonly {
+		sb.Append("?readonly=1")
+		hasQuery = true
+	}
+	if sessionId.Len() > 0 {
+		if !ValidateHeaderSafe(sessionId) {
+			return .Err(ClickHouseError.New(.InvalidConfig, "sessionId contains invalid control bytes"))
+		}
+		sb.AppendByte(if hasQuery { b'&' } else { b'?' })
+		sb.Append("session_id=")
+		AppendUrlEncoded(sb, sessionId)
+		hasQuery = true
+	}
+	if params.Len() > 0 {
+		var keys = params.Keys()
+		keys.Sort()
+		var i: I64 = 0
+		for i < keys.Len() {
+			let k = keys[i]
+			if !ValidateParamName(k) {
+				return .Err(ClickHouseError.New(.InvalidConfig, "invalid query parameter name: " + k))
+			}
+			sb.AppendByte(if hasQuery { b'&' } else { b'?' })
+			sb.Append("param_")
+			sb.Append(k)
+			sb.AppendByte(b'=')
+			if let .Some(v) = params.Get(k) {
+				AppendUrlEncoded(sb, v)
+			}
+			hasQuery = true
+			i += 1
+		}
+	}
+	.Ok(sb.Build())
+}
+
+/// Builds a ClickHouse `INSERT INTO <table> FORMAT JSONEachRow` URL after validating `table`.
+pub fun BuildInsertUrl(baseUrl: String, table: String, sessionId: String) -> String ! ClickHouseError {
+	if !ValidateTableName(table) {
+		return .Err(ClickHouseError.New(.InvalidConfig, "invalid table name: " + table))
+	}
+	let norm = NormalizeBaseUrl(baseUrl)
+	let sb = StringBuilder.WithCapacity(norm.Len() + table.Len() + 64)
+	sb.Append(norm)
+	sb.Append("/?query=")
+	AppendUrlEncoded(sb, "INSERT INTO " + table + " FORMAT JSONEachRow")
+	if sessionId.Len() > 0 {
+		if !ValidateHeaderSafe(sessionId) {
+			return .Err(ClickHouseError.New(.InvalidConfig, "sessionId contains invalid control bytes"))
+		}
+		sb.Append("&session_id=")
+		AppendUrlEncoded(sb, sessionId)
+	}
+	.Ok(sb.Build())
+}
+
+/// Builds the ClickHouse `/ping` URL from `baseUrl`.
+pub fun BuildPingUrl(baseUrl: String) -> String {
+	NormalizeBaseUrl(baseUrl) + "/ping"
+}

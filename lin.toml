@@ -1,0 +1,12 @@
+[package]
+name = "clickhouse"
+version = "0.1.0"
+lin = ">=0.20.0"
+entry = "src"
+description = "Lightweight pure-Lin ClickHouse HTTP client with parameterized queries, bounded JSONEachRow/TSV parsing, gzip batch inserts, and session header support."
+description_zh = "轻量纯 Lin ClickHouse HTTP 客户端，支持参数化查询、有界 JSONEachRow/TSV 解析、gzip 批量写入与会话请求头。"
+license = "Apache-2.0"
+
+[dependencies]
+"lin-community/grove" = ">=0.3.2"
+"lin-community/gzip" = ">=0.2.4"

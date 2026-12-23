@@ -1,0 +1,75 @@
+//! Structured error types for the pure-Lin ClickHouse HTTP client.
+
+/// Error categories returned by `clickhouse` operations.
+pub enum ClickHouseErrorKind {
+	InvalidConfig
+	Http
+	Query
+	Parse
+	LimitExceeded
+	Timeout
+	Io
+}
+
+/// Structured error returned by all fallible `clickhouse` operations.
+pub struct ClickHouseError {
+	pub kind: ClickHouseErrorKind
+	pub code: I64 = 0
+	pub status: I64 = 0
+	pub message: String
+}
+
+def ClickHouseError {
+	/// Creates a new `ClickHouseError` with `kind` and `message`.
+	pub fun New(kind: ClickHouseErrorKind, message: String) -> ClickHouseError {
+		ClickHouseError{
+			kind: kind
+			code: 0
+			status: 0
+			message: message
+		}
+	}
+
+	/// Creates a new `ClickHouseError` carrying a ClickHouse server code and HTTP status.
+	pub fun WithCode(kind: ClickHouseErrorKind, code: I64, status: I64, message: String) -> ClickHouseError {
+		ClickHouseError{
+			kind: kind
+			code: code
+			status: status
+			message: message
+		}
+	}
+
+	/// Returns the canonical string name of `self.kind`.
+	pub fun KindName(self) -> String {
+		match self.kind {
+			.InvalidConfig => "InvalidConfig"
+			.Http => "Http"
+			.Query => "Query"
+			.Parse => "Parse"
+			.LimitExceeded => "LimitExceeded"
+			.Timeout => "Timeout"
+			.Io => "Io"
+		}
+	}
+}
+
+def ClickHouseError: ToString {
+	/// Formats the error as a diagnostic string with kind, optional HTTP status, and optional ClickHouse code.
+	pub fun ToString(self) -> String {
+		let sb = StringBuilder.New()
+		sb.Append("clickhouse [")
+		sb.Append(self.KindName())
+		if self.status > 0 {
+			sb.Append(" http=")
+			sb.AppendI64(self.status)
+		}
+		if self.code > 0 {
+			sb.Append(" code=")
+			sb.AppendI64(self.code)
+		}
+		sb.Append("]: ")
+		sb.Append(self.message)
+		sb.Build()
+	}
+}

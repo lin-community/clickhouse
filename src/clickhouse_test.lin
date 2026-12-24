@@ -532,7 +532,7 @@ fun TestGzipBatchRoundTripAndTsvEdgeCases(t: ^testing.Test) {
 	let raw = match gzip.GzipDecompress(gz) {
 		.Ok(d) => String.FromBytes(d.AsSlice())
 		.Err(e) => {
-			t.Fail("decompress failed: " + e)
+			t.Fail("decompress failed: " + e.ToString())
 			return
 		}
 	}
@@ -727,7 +727,7 @@ fun TestLargeBatchStress1kRows(t: ^testing.Test) {
 	let raw = match gzip.GzipDecompress(gz) {
 		.Ok(d) => String.FromBytes(d.AsSlice())
 		.Err(e) => {
-			t.Fail("stress gzip decode failed: " + e)
+			t.Fail("stress gzip decode failed: " + e.ToString())
 			return
 		}
 	}

@@ -1,0 +1,53 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+Pure-Lin ClickHouse HTTP client built on `grove.http` and `gzip`.
+- `pub struct ClickHouseClient { /* private fields */ }` — Lightweight ClickHouse HTTP client supporting parameterized queries,
+- `pub fun ClickHouseClient.New(cfg: ClickHouseConfig) -> Result[ClickHouseClient,ClickHouseError]` — Constructs a new `ClickHouseClient` after validating `cfg`.
+- `pub fun ClickHouseClient.Close(self)` — Closes idle pooled HTTP keep-alive connections owned by this client.
+- `pub fun ClickHouseClient.Ping(self) -> Result[Unit,ClickHouseError]` — Sends `GET /ping` and succeeds on HTTP 200.
+- `pub fun ClickHouseClient.QueryJsonEachRow(self, sql: String, params: Map[String,String]) -> Result[List[String],ClickHouseError]` — Executes a parameterized SQL query and parses the response as bounded `JSONEachRow`.
+- `pub fun ClickHouseClient.QueryTsv(self, sql: String, params: Map[String,String]) -> Result[ChResult,ClickHouseError]` — Executes a parameterized SQL query and parses `TabSeparatedWithNamesAndTypes` into `ChResult`.
+- `pub fun ClickHouseClient.InsertJsonEachRow(self, table: String, rowsJson: List[String]) -> Result[Unit,ClickHouseError]` — Inserts JSON object rows into `table` using `FORMAT JSONEachRow`,
+- `pub enum ClickHouseErrorKind { InvalidConfig Http Query Parse LimitExceeded Timeout Io }` — Error categories returned by `clickhouse` operations.
+- `pub struct ClickHouseError { pub kind: ClickHouseErrorKind pub code: I64 pub status: I64 pub message: String }` — Structured error returned by all fallible `clickhouse` operations.
+- `pub fun ClickHouseError.New(kind: ClickHouseErrorKind, message: String) -> ClickHouseError` — Creates a new `ClickHouseError` with `kind` and `message`.
+- `pub fun ClickHouseError.WithCode(kind: ClickHouseErrorKind, code: I64, status: I64, message: String) -> ClickHouseError` — Creates a new `ClickHouseError` carrying a ClickHouse server code and HTTP status.
+- `pub fun ClickHouseError.KindName(self) -> String` — Returns the canonical string name of `self.kind`.
+- `pub fun ClickHouseError.ToString(self) -> String` — Formats the error as a diagnostic string with kind, optional HTTP status, and optional ClickHouse code.
+- `pub fun EnsureFormat(sql: String, formatName: String) -> String` — Ensures `sql` ends with `FORMAT <formatName>`, stripping a single trailing `;`
+- `pub fun ParseJsonEachRow(body: String, maxBytes: I64) -> Result[List[String],ClickHouseError]` — Parses a bounded ClickHouse `JSONEachRow` response body into validated JSON object strings.
+- `pub fun EncodeJsonEachRowBatch(rowsJson: List[String], useGzip: Bool) -> Result[List[U8],ClickHouseError]` — Encodes `rowsJson` as newline-delimited `JSONEachRow`, optionally compressed with gzip.
+- `pub fun UnescapeTsvField(raw: Slice[U8]) -> Result[String,ClickHouseError]` — Unescapes a single ClickHouse TabSeparated field value.
+- `pub fun ParseTsvWithNamesAndTypes(body: String, maxBytes: I64) -> Result[ChResult,ClickHouseError]` — Parses a bounded ClickHouse `TabSeparatedWithNamesAndTypes` response into `ChResult`.
+- `pub fun ParseClickHouseError(status: I64, body: String) -> ClickHouseError` — Parses a ClickHouse HTTP error response into a structured `ClickHouseError`,
+- `pub const DEFAULT_MAX_RESPONSE_BYTES: I64` — Default maximum response body size in bytes (32 MiB).
+- `pub const DEFAULT_MAX_ROWS: I64` — Default maximum number of rows accepted when parsing a single response.
+- `pub const DEFAULT_MAX_COLUMNS: I64` — Default maximum number of columns accepted in a TSV response.
+- `pub const DEFAULT_MAX_JSON_DEPTH: I64` — Default maximum JSON nesting depth when validating `JSONEachRow` payloads.
+- `pub struct ClickHouseConfig { pub baseUrl: String pub database: String pub user: String pub password: String pub useGzip: Bool pub timeoutMs: I64 pub maxResponseBytes: I64 pub readonly: Bool pub sessionId: String }` — Configuration for `ClickHouseClient`.
+- `pub struct ChResult { pub columns: List[String] pub types: List[String] pub rowsJson: List[String] }` — Result returned by `QueryTsv` (`TabSeparatedWithNamesAndTypes`).
+- `pub fun ValidateHeaderSafe(s: String) -> Bool` — Returns `true` when `s` contains no CR (`\r`), LF (`\n`), or NUL (`\0`) bytes.
+- `pub fun ValidateTableName(table: String) -> Bool` — Validates a ClickHouse table identifier against `[A-Za-z_][A-Za-z0-9_.]{0,127}`
+- `pub fun ValidateParamName(name: String) -> Bool` — Validates a ClickHouse query parameter name against `[A-Za-z_][A-Za-z0-9_]{0,63}`.
+- `pub fun NormalizeBaseUrl(baseUrl: String) -> String` — Normalizes a `baseUrl` by removing trailing `/` characters.
+- `pub fun ValidateBaseUrl(baseUrl: String) -> Result[Unit,ClickHouseError]` — Validates `baseUrl` strictly: only `http://` or `https://`, non-empty host, valid port,
+- `pub fun ValidateConfig(cfg: ClickHouseConfig) -> Result[Unit,ClickHouseError]` — Validates all fields of `ClickHouseConfig`.
+- `pub fun UrlEncodeComponent(s: String) -> String` — Percent-encodes a UTF-8 string according to RFC 3986 unreserved characters.
+- `pub fun BuildQueryUrl(baseUrl: String, params: Map[String,String], readonly: Bool, sessionId: String) -> Result[String,ClickHouseError]` — Builds a ClickHouse query URL with validated `param_<name>=<encoded>` bindings,
+- `pub fun BuildInsertUrl(baseUrl: String, table: String, sessionId: String) -> Result[String,ClickHouseError]` — Builds a ClickHouse `INSERT INTO <table> FORMAT JSONEachRow` URL after validating `table`.
+- `pub fun BuildPingUrl(baseUrl: String) -> String` — Builds the ClickHouse `/ping` URL from `baseUrl`.
+

@@ -90,7 +90,9 @@ def ClickHouseClient {
 			.Ok(r) => r
 			.Err(e) => return .Err(MapGroveError(e))
 		}
-		if !resp.Ok() { return .Err(ParseClickHouseError(resp.status, resp.Text())) }
+		if !resp.Ok() {
+			return .Err(ParseClickHouseError(resp.status, resp.Text()))
+		}
 		.Ok(.())
 	}
 
@@ -109,7 +111,9 @@ def ClickHouseClient {
 			.Ok(r) => r
 			.Err(e) => return .Err(MapGroveError(e))
 		}
-		if !resp.Ok() { return .Err(ParseClickHouseError(resp.status, resp.Text())) }
+		if !resp.Ok() {
+			return .Err(ParseClickHouseError(resp.status, resp.Text()))
+		}
 		ParseJsonEachRow(resp.Text(), self.cfg.maxResponseBytes)
 	}
 
@@ -128,7 +132,9 @@ def ClickHouseClient {
 			.Ok(r) => r
 			.Err(e) => return .Err(MapGroveError(e))
 		}
-		if !resp.Ok() { return .Err(ParseClickHouseError(resp.status, resp.Text())) }
+		if !resp.Ok() {
+			return .Err(ParseClickHouseError(resp.status, resp.Text()))
+		}
 		ParseTsvWithNamesAndTypes(resp.Text(), self.cfg.maxResponseBytes)
 	}
 
@@ -142,7 +148,9 @@ def ClickHouseClient {
 			.Ok(u) => u
 			.Err(e) => return .Err(e)
 		}
-		if rowsJson.Len() == 0 { return .Ok(.()) }
+		if rowsJson.Len() == 0 {
+			return .Ok(.())
+		}
 		let payload = match EncodeJsonEachRowBatch(rowsJson, self.cfg.useGzip) {
 			.Ok(b) => b
 			.Err(e) => return .Err(e)
@@ -156,7 +164,9 @@ def ClickHouseClient {
 			.Ok(r) => r
 			.Err(e) => return .Err(MapGroveError(e))
 		}
-		if !resp.Ok() { return .Err(ParseClickHouseError(resp.status, resp.Text())) }
+		if !resp.Ok() {
+			return .Err(ParseClickHouseError(resp.status, resp.Text()))
+		}
 		.Ok(.())
 	}
 }

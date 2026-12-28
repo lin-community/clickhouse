@@ -17,7 +17,7 @@ Lightweight pure-Lin ClickHouse HTTP client built on `grove.http` and `gzip` for
 "lin-community/clickhouse" = ">=0.1.0"
 ```
 
-Requires Lin `>=0.20.0`. Dependencies: `lin-community/grove >= 0.3.2`, `lin-community/gzip >= 0.2.4`.
+Requires Lin `>=0.22.0`. Dependencies: `lin-community/grove >= 0.7.0` (`features = ["http"]`), `lin-community/gzip >= 0.3.0`.
 
 ## Quick Start
 

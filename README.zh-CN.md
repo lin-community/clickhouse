@@ -17,7 +17,7 @@
 "lin-community/clickhouse" = ">=0.1.0"
 ```
 
-需要 Lin `>=0.20.0`。依赖：`lin-community/grove >= 0.3.2`、`lin-community/gzip >= 0.2.4`。
+需要 Lin `>=0.22.0`。依赖：`lin-community/grove >= 0.7.0`（`features = ["http"]`）、`lin-community/gzip >= 0.3.0`。
 
 ## 快速上手
 

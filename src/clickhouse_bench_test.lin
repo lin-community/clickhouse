@@ -8,13 +8,13 @@ fun MakeJsonRows(count: I64) -> List[String] {
 	var i: I64 = 0
 	for i < count {
 		let sb = StringBuilder.WithCapacity(96)
-		sb.Append("{\"id\":")
+		sb.Append(#"{"id":"#)
 		sb.AppendI64(i)
-		sb.Append(",\"tenant\":\"acct_")
+		sb.Append(#","tenant":"acct_"#)
 		sb.AppendI64(i % 16)
-		sb.Append("\",\"latency_ms\":")
+		sb.Append(#"","latency_ms":"#)
 		sb.AppendI64(i * 37 % 500)
-		sb.Append(",\"ok\":")
+		sb.Append(#","ok":"#)
 		sb.Append(if i % 5 == 0 { "false" } else { "true" })
 		sb.Append("}")
 		rows.Push(sb.Build())
@@ -62,24 +62,24 @@ fun MakeTsvPayload(count: I64) -> String {
 fun BenchParseJsonEachRow1k(b: ^testing.Bench) {
 	let payload = MakeJsonEachRowPayload(1000)
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match ParseJsonEachRow(payload, DEFAULT_MAX_RESPONSE_BYTES) {
 			.Ok(rows) => b.Keep(rows.Len())
 			.Err(_) => b.Keep(-1)
 		}
-	})
+	}
 }
 
 @Bench
 fun BenchParseTsv1k(b: ^testing.Bench) {
 	let payload = MakeTsvPayload(1000)
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match ParseTsvWithNamesAndTypes(payload, DEFAULT_MAX_RESPONSE_BYTES) {
 			.Ok(res) => b.Keep(res.rowsJson.Len())
 			.Err(_) => b.Keep(-1)
 		}
-	})
+	}
 }
 
 @Bench
@@ -94,25 +94,25 @@ fun BenchEncodeGzipBatch1k(b: ^testing.Bench) {
 	}
 	_ = gzip.GzipCompress(raw)
 	b.SetBytes(raw.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match EncodeJsonEachRowBatch(rows, true) {
 			.Ok(gz) => b.Keep(gz.Len())
 			.Err(_) => b.Keep(-1)
 		}
-	})
+	}
 }
 
 @Bench
 fun BenchBuildParamUrl(b: ^testing.Bench) {
-	var params = Map[String, String].New()
+	let params = Map[String, String].New()
 	params.Set("tenant_id", "acme-prod/us-east-1")
 	params.Set("from_ts", "2026-12-01 00:00:00")
 	params.Set("to_ts", "2026-12-23 23:59:59")
 	params.Set("search", "timeout & retry=3")
-	b.Iter(() => {
+	b.Iter { =>
 		match BuildQueryUrl("http://127.0.0.1:8123", params, true, "sess_01") {
 			.Ok(u) => b.Keep(u.Len())
 			.Err(_) => b.Keep(-1)
 		}
-	})
+	}
 }

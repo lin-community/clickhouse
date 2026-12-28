@@ -40,7 +40,9 @@ pub fun ValidateHeaderSafe(s: String) -> Bool {
 	var i: I64 = 0
 	for i < bs.Len() {
 		let b = bs[i]
-		if b == b'\r' || b == b'\n' || b == 0 as U8 { return false }
+		if b == b'\r' || b == b'\n' || b == 0 as U8 {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -48,7 +50,7 @@ pub fun ValidateHeaderSafe(s: String) -> Bool {
 
 @NoGC
 fun IsAsciiAlpha(b: U8) -> Bool {
-	b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z'
+	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
 }
 
 @NoGC
@@ -66,16 +68,24 @@ fun IsUnreservedUrlByte(b: U8) -> Bool {
 pub fun ValidateTableName(table: String) -> Bool {
 	let bs = table.Bytes()
 	let n = bs.Len()
-	if n == 0 || n > 128 { return false }
+	if n == 0 || n > 128 {
+		return false
+	}
 	let first = bs[0]
-	if !IsAsciiAlpha(first) && first != b'_' { return false }
-	if bs[n - 1] == b'.' { return false }
+	if !IsAsciiAlpha(first) && first != b'_' {
+		return false
+	}
+	if bs[n - 1] == b'.' {
+		return false
+	}
 	var prevDot = false
 	var i: I64 = 1
 	for i < n {
 		let b = bs[i]
 		if b == b'.' {
-			if prevDot { return false }
+			if prevDot {
+				return false
+			}
 			prevDot = true
 		} else if IsAsciiAlpha(b) || IsAsciiDigit(b) || b == b'_' {
 			prevDot = false
@@ -91,13 +101,19 @@ pub fun ValidateTableName(table: String) -> Bool {
 pub fun ValidateParamName(name: String) -> Bool {
 	let bs = name.Bytes()
 	let n = bs.Len()
-	if n == 0 || n > 64 { return false }
+	if n == 0 || n > 64 {
+		return false
+	}
 	let first = bs[0]
-	if !IsAsciiAlpha(first) && first != b'_' { return false }
+	if !IsAsciiAlpha(first) && first != b'_' {
+		return false
+	}
 	var i: I64 = 1
 	for i < n {
 		let b = bs[i]
-		if !IsAsciiAlpha(b) && !IsAsciiDigit(b) && b != b'_' { return false }
+		if !IsAsciiAlpha(b) && !IsAsciiDigit(b) && b != b'_' {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -119,13 +135,15 @@ pub fun NormalizeBaseUrl(baseUrl: String) -> String {
 
 fun HasHttpScheme(bs: Slice[U8]) -> I64 {
 	if bs.Len() >= 7 {
-		let c0 = bs[0] | 0x20 as U8
-		let c1 = bs[1] | 0x20 as U8
-		let c2 = bs[2] | 0x20 as U8
-		let c3 = bs[3] | 0x20 as U8
+		let c0 = bs[0] | (0x20 as U8)
+		let c1 = bs[1] | (0x20 as U8)
+		let c2 = bs[2] | (0x20 as U8)
+		let c3 = bs[3] | (0x20 as U8)
 		if c0 == b'h' && c1 == b't' && c2 == b't' && c3 == b'p' {
-			if bs[4] == b':' && bs[5] == b'/' && bs[6] == b'/' { return 7 }
-			if bs.Len() >= 8 && bs[4] | 0x20 as U8 == b's' && bs[5] == b':' && bs[6] == b'/' && bs[7] == b'/' {
+			if bs[4] == b':' && bs[5] == b'/' && bs[6] == b'/' {
+				return 7
+			}
+			if bs.Len() >= 8 && (bs[4] | (0x20 as U8)) == b's' && bs[5] == b':' && bs[6] == b'/' && bs[7] == b'/' {
 				return 8
 			}
 		}
@@ -134,7 +152,9 @@ fun HasHttpScheme(bs: Slice[U8]) -> I64 {
 }
 
 fun ValidateAuthority(authority: Slice[U8]) -> Bool {
-	if authority.Len() == 0 { return false }
+	if authority.Len() == 0 {
+		return false
+	}
 	var hostEnd = authority.Len()
 	var i: I64 = 0
 	if authority[0] == b'[' {
@@ -147,9 +167,13 @@ fun ValidateAuthority(authority: Slice[U8]) -> Bool {
 			}
 			i += 1
 		}
-		if closeIdx <= 1 { return false }
+		if closeIdx <= 1 {
+			return false
+		}
 		if closeIdx + 1 < authority.Len() {
-			if authority[closeIdx + 1] != b':' { return false }
+			if authority[closeIdx + 1] != b':' {
+				return false
+			}
 			hostEnd = closeIdx + 1
 		} else {
 			return true
@@ -157,27 +181,37 @@ fun ValidateAuthority(authority: Slice[U8]) -> Bool {
 	} else {
 		var colonIdx: I64 = -1
 		for i < authority.Len() {
-			if authority[i] == b'@' { return false }
+			if authority[i] == b'@' {
+				return false
+			}
 			if authority[i] == b':' {
-				if colonIdx >= 0 { return false }
+				if colonIdx >= 0 {
+					return false
+				}
 				colonIdx = i
 			}
 			i += 1
 		}
 		if colonIdx >= 0 {
-			if colonIdx == 0 { return false }
+			if colonIdx == 0 {
+				return false
+			}
 			hostEnd = colonIdx
 		} else {
 			return true
 		}
 	}
 	let portSlice = authority[hostEnd + 1..authority.Len()]
-	if portSlice.Len() == 0 || portSlice.Len() > 5 { return false }
+	if portSlice.Len() == 0 || portSlice.Len() > 5 {
+		return false
+	}
 	var port: I64 = 0
 	var p: I64 = 0
 	for p < portSlice.Len() {
 		let d = portSlice[p]
-		if !IsAsciiDigit(d) { return false }
+		if !IsAsciiDigit(d) {
+			return false
+		}
 		port = port * 10 + (d - b'0') as I64
 		p += 1
 	}
@@ -260,7 +294,9 @@ pub fun UrlEncodeComponent(s: String) -> String {
 		}
 		i += 1
 	}
-	if !needsEncode { return s }
+	if !needsEncode {
+		return s
+	}
 	let sb = StringBuilder.WithCapacity(bs.Len() + 16)
 	i = 0
 	for i < bs.Len() {
@@ -270,7 +306,7 @@ pub fun UrlEncodeComponent(s: String) -> String {
 		} else {
 			sb.AppendByte(b'%')
 			sb.AppendByte(HEX_UPPER[(b >> 4) as I64])
-			sb.AppendByte(HEX_UPPER[(b & 0x0F as U8) as I64])
+			sb.AppendByte(HEX_UPPER[(b & (0x0F as U8)) as I64])
 		}
 		i += 1
 	}
@@ -290,7 +326,7 @@ fun AppendUrlEncoded(sb: StringBuilder, s: String) {
 			}
 			sb.AppendByte(b'%')
 			sb.AppendByte(HEX_UPPER[(b >> 4) as I64])
-			sb.AppendByte(HEX_UPPER[(b & 0x0F as U8) as I64])
+			sb.AppendByte(HEX_UPPER[(b & (0x0F as U8)) as I64])
 			segStart = i + 1
 		}
 		i += 1
@@ -302,7 +338,12 @@ fun AppendUrlEncoded(sb: StringBuilder, s: String) {
 
 /// Builds a ClickHouse query URL with validated `param_<name>=<encoded>` bindings,
 /// optional `readonly=1`, and optional `session_id=<encoded>`.
-pub fun BuildQueryUrl(baseUrl: String, params: Map[String, String], readonly: Bool, sessionId: String) -> String ! ClickHouseError {
+pub fun BuildQueryUrl(
+	baseUrl: String,
+	params: Map[String, String],
+	readonly: Bool,
+	sessionId: String,
+) -> String ! ClickHouseError {
 	let norm = NormalizeBaseUrl(baseUrl)
 	let sb = StringBuilder.WithCapacity(norm.Len() + 64)
 	sb.Append(norm)
@@ -322,7 +363,7 @@ pub fun BuildQueryUrl(baseUrl: String, params: Map[String, String], readonly: Bo
 		hasQuery = true
 	}
 	if params.Len() > 0 {
-		var keys = params.Keys()
+		let keys = params.Keys()
 		keys.Sort()
 		var i: I64 = 0
 		for i < keys.Len() {

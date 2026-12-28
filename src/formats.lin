@@ -32,13 +32,21 @@ fun TrimRange(bs: Slice[U8], start: I64, endExclusive: I64) -> struct(I64, I64) 
 
 fun MatchAsciiTailIgnoreCase(bs: Slice[U8], endExclusive: I64, lowerPattern: Slice[U8]) -> Bool {
 	let plen = lowerPattern.Len()
-	if endExclusive < plen { return false }
+	if endExclusive < plen {
+		return false
+	}
 	let start = endExclusive - plen
 	var i: I64 = 0
 	for i < plen {
 		let c = bs[start + i]
-		let lc = if c >= b'A' && c <= b'Z' { c | 0x20 as U8 } else { c }
-		if lc != lowerPattern[i] { return false }
+		let lc = if c >= b'A' && c <= b'Z' {
+			c | (0x20 as U8)
+		} else {
+			c
+		}
+		if lc != lowerPattern[i] {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -60,7 +68,9 @@ pub fun EnsureFormat(sql: String, formatName: String) -> String {
 		let beforeFmt = TrimRange(core, 0, core.Len() - fmtLower.Len())
 		if MatchAsciiTailIgnoreCase(core, beforeFmt.1, b"format") {
 			let kwStart = beforeFmt.1 - 6
-			if kwStart == 0 || IsWsByte(core[kwStart - 1]) { return String.FromBytes(core) }
+			if kwStart == 0 || IsWsByte(core[kwStart - 1]) {
+				return String.FromBytes(core)
+			}
 		}
 	}
 	let sb = StringBuilder.WithCapacity(core.Len() + formatName.Len() + 10)
@@ -72,7 +82,7 @@ pub fun EnsureFormat(sql: String, formatName: String) -> String {
 
 /// Validates that `row` is a strict RFC 8259 JSON object (`{...}`) within `DEFAULT_MAX_JSON_DEPTH`.
 fun ValidateJsonObject(row: String, invalidKind: ClickHouseErrorKind) -> Unit ! ClickHouseError {
-	let opts = json.ParseOptions{ allowDuplicateKeys: false; maxDepth: DEFAULT_MAX_JSON_DEPTH }
+	let opts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: DEFAULT_MAX_JSON_DEPTH }
 	match json.ParseWith(row, opts) {
 		.Ok(v) => {
 			match v {
@@ -181,7 +191,9 @@ pub fun UnescapeTsvField(raw: Slice[U8]) -> String ! ClickHouseError {
 		}
 		i += 1
 	}
-	if !hasBackslash { return .Ok(String.FromBytes(raw)) }
+	if !hasBackslash {
+		return .Ok(String.FromBytes(raw))
+	}
 	let out = List[U8].WithCapacity(raw.Len())
 	i = 0
 	for i < raw.Len() {
@@ -231,9 +243,9 @@ fun AppendJsonEscaped(sb: StringBuilder, s: String) {
 				sb.Append(String.FromBytes(bs[segStart..i]))
 			}
 			if b == b'"' {
-				sb.Append("\\\"")
+				sb.Append(#"\""#)
 			} else if b == b'\\' {
-				sb.Append("\\\\")
+				sb.Append(#"\\"#)
 			} else if b == 0x08 as U8 {
 				sb.Append("\\b")
 			} else if b == 0x0C as U8 {
@@ -247,7 +259,7 @@ fun AppendJsonEscaped(sb: StringBuilder, s: String) {
 			} else {
 				sb.Append("\\u00")
 				sb.AppendByte(JSON_HEX_LOWER[(b >> 4) as I64])
-				sb.AppendByte(JSON_HEX_LOWER[(b & 0x0F as U8) as I64])
+				sb.AppendByte(JSON_HEX_LOWER[(b & (0x0F as U8)) as I64])
 			}
 			segStart = i + 1
 		}
@@ -276,11 +288,15 @@ fun UnwrapChType(colType: String) -> String {
 @NoGC
 fun IsValidJsonNumberSlice(raw: Slice[U8]) -> Bool {
 	let n = raw.Len()
-	if n == 0 { return false }
+	if n == 0 {
+		return false
+	}
 	var i: I64 = 0
 	if raw[i] == b'-' {
 		i += 1
-		if i >= n { return false }
+		if i >= n {
+			return false
+		}
 	}
 	if raw[i] == b'0' {
 		i += 1
@@ -294,7 +310,9 @@ fun IsValidJsonNumberSlice(raw: Slice[U8]) -> Bool {
 	}
 	if i < n && raw[i] == b'.' {
 		i += 1
-		if i >= n || !IsDigitByte(raw[i]) { return false }
+		if i >= n || !IsDigitByte(raw[i]) {
+			return false
+		}
 		for i < n && IsDigitByte(raw[i]) {
 			i += 1
 		}
@@ -304,7 +322,9 @@ fun IsValidJsonNumberSlice(raw: Slice[U8]) -> Bool {
 		if i < n && (raw[i] == b'+' || raw[i] == b'-') {
 			i += 1
 		}
-		if i >= n || !IsDigitByte(raw[i]) { return false }
+		if i >= n || !IsDigitByte(raw[i]) {
+			return false
+		}
 		for i < n && IsDigitByte(raw[i]) {
 			i += 1
 		}
@@ -313,7 +333,10 @@ fun IsValidJsonNumberSlice(raw: Slice[U8]) -> Bool {
 }
 
 fun IsChNumericType(baseType: String) -> Bool {
-	baseType == "Int8" || baseType == "Int16" || baseType == "Int32" || baseType == "Int64" || baseType == "UInt8" || baseType == "UInt16" || baseType == "UInt32" || baseType == "UInt64" || baseType == "Float32" || baseType == "Float64" || baseType.StartsWith("Decimal")
+	baseType == "Int8" || baseType == "Int16" || baseType == "Int32" || baseType == "Int64" ||
+		baseType == "UInt8" || baseType == "UInt16" || baseType == "UInt32" ||
+		baseType == "UInt64" || baseType == "Float32" || baseType == "Float64" ||
+		baseType.StartsWith("Decimal")
 }
 
 fun AppendTsvCellJson(sb: StringBuilder, raw: Slice[U8], baseType: String) -> Unit ! ClickHouseError {
@@ -322,11 +345,13 @@ fun AppendTsvCellJson(sb: StringBuilder, raw: Slice[U8], baseType: String) -> Un
 		return .Ok(.())
 	}
 	if baseType == "Bool" {
-		if raw.Len() == 4 && raw[0] == b't' && raw[1] == b'r' && raw[2] == b'u' && raw[3] == b'e' || raw.Len() == 1 && raw[0] == b'1' {
+		if (raw.Len() == 4 && raw[0] == b't' && raw[1] == b'r' && raw[2] == b'u' && raw[3] == b'e') ||
+				(raw.Len() == 1 && raw[0] == b'1') {
 			sb.Append("true")
 			return .Ok(.())
 		}
-		if raw.Len() == 5 && raw[0] == b'f' && raw[1] == b'a' && raw[2] == b'l' && raw[3] == b's' && raw[4] == b'e' || raw.Len() == 1 && raw[0] == b'0' {
+		if (raw.Len() == 5 && raw[0] == b'f' && raw[1] == b'a' && raw[2] == b'l' && raw[3] == b's' && raw[4] == b'e') ||
+				(raw.Len() == 1 && raw[0] == b'0') {
 			sb.Append("false")
 			return .Ok(.())
 		}
@@ -492,7 +517,8 @@ pub fun ParseClickHouseError(status: I64, body: String) -> ClickHouseError {
 	let trimmed = body.Trim()
 	let bs = trimmed.Bytes()
 	var code: I64 = 0
-	if bs.Len() >= 6 && bs[0] == b'C' && bs[1] == b'o' && bs[2] == b'd' && bs[3] == b'e' && bs[4] == b':' && bs[5] == b' ' {
+	if bs.Len() >= 6 && bs[0] == b'C' && bs[1] == b'o' && bs[2] == b'd' && bs[3] == b'e' &&
+			bs[4] == b':' && bs[5] == b' ' {
 		var idx: I64 = 6
 		for idx < bs.Len() && IsDigitByte(bs[idx]) {
 			code = code * 10 + (bs[idx] - b'0') as I64

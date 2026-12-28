@@ -121,7 +121,7 @@ pub fun ParseJsonEachRow(body: String, maxBytes: I64) -> List[String] ! ClickHou
 				if rows.Len() >= DEFAULT_MAX_ROWS {
 					return .Err(ClickHouseError.New(.LimitExceeded, "JSONEachRow row count exceeds limit"))
 				}
-				let rowStr = String.FromBytes(bs[tr.0..tr.1])
+				let rowStr = body.Slice(tr.0, tr.1)
 				match ValidateJsonObject(rowStr, .Parse) {
 					.Ok(_) => .()
 					.Err(e) => return .Err(e)
@@ -155,7 +155,7 @@ pub fun EncodeJsonEachRowBatch(rowsJson: List[String], useGzip: Bool) -> List[U8
 			}
 			j += 1
 		}
-		let rowStr = String.FromBytes(bs[tr.0..tr.1])
+		let rowStr = rowsJson[i].Slice(tr.0, tr.1)
 		match ValidateJsonObject(rowStr, .Parse) {
 			.Ok(_) => .()
 			.Err(e) => return .Err(e)
@@ -233,14 +233,14 @@ pub fun UnescapeTsvField(raw: Slice[U8]) -> String ! ClickHouseError {
 
 fun AppendJsonEscaped(sb: StringBuilder, s: String) {
 	sb.AppendByte(b'"')
-	let bs = s.Bytes()
+	let n = s.Len()
 	var segStart: I64 = 0
 	var i: I64 = 0
-	for i < bs.Len() {
-		let b = bs[i]
+	for i < n {
+		let b = s.ByteAt(i)
 		if b == b'"' || b == b'\\' || b < 0x20 as U8 {
 			if i > segStart {
-				sb.Append(String.FromBytes(bs[segStart..i]))
+				sb.Append(s.Slice(segStart, i))
 			}
 			if b == b'"' {
 				sb.Append(#"\""#)
@@ -265,10 +265,64 @@ fun AppendJsonEscaped(sb: StringBuilder, s: String) {
 		}
 		i += 1
 	}
-	if bs.Len() > segStart {
-		sb.Append(String.FromBytes(bs[segStart..bs.Len()]))
+	if n > segStart {
+		sb.Append(s.Slice(segStart, n))
 	}
 	sb.AppendByte(b'"')
+}
+
+fun AppendTsvCellJsonFromBody(
+	sb: StringBuilder,
+	body: String,
+	bs: Slice[U8],
+	start: I64,
+	end: I64,
+	isNum: Bool,
+	isBool: Bool,
+) -> Unit ! ClickHouseError {
+	let cellLen = end - start
+	if cellLen == 2 && bs[start] == b'\\' && bs[start + 1] == b'N' {
+		sb.Append("null")
+		return .Ok(.())
+	}
+	if isBool {
+		if (cellLen == 4 && bs[start] == b't' && bs[start + 1] == b'r' &&
+				bs[start + 2] == b'u' && bs[start + 3] == b'e') ||
+				(cellLen == 1 && bs[start] == b'1') {
+			sb.Append("true")
+			return .Ok(.())
+		}
+		if (cellLen == 5 && bs[start] == b'f' && bs[start + 1] == b'a' &&
+				bs[start + 2] == b'l' && bs[start + 3] == b's' && bs[start + 4] == b'e') ||
+				(cellLen == 1 && bs[start] == b'0') {
+			sb.Append("false")
+			return .Ok(.())
+		}
+	}
+	let raw = bs[start..end]
+	if isNum && IsValidJsonNumberSlice(raw) {
+		sb.Append(body.Slice(start, end))
+		return .Ok(.())
+	}
+	var hasBackslash = false
+	var i = start
+	for i < end {
+		if bs[i] == b'\\' {
+			hasBackslash = true
+			break
+		}
+		i += 1
+	}
+	if !hasBackslash {
+		AppendJsonEscaped(sb, body.Slice(start, end))
+		return .Ok(.())
+	}
+	let decoded = match UnescapeTsvField(raw) {
+		.Ok(s) => s
+		.Err(e) => return .Err(e)
+	}
+	AppendJsonEscaped(sb, decoded)
+	.Ok(.())
 }
 
 fun UnwrapChType(colType: String) -> String {
@@ -337,35 +391,6 @@ fun IsChNumericType(baseType: String) -> Bool {
 		baseType == "UInt8" || baseType == "UInt16" || baseType == "UInt32" ||
 		baseType == "UInt64" || baseType == "Float32" || baseType == "Float64" ||
 		baseType.StartsWith("Decimal")
-}
-
-fun AppendTsvCellJson(sb: StringBuilder, raw: Slice[U8], baseType: String) -> Unit ! ClickHouseError {
-	if raw.Len() == 2 && raw[0] == b'\\' && raw[1] == b'N' {
-		sb.Append("null")
-		return .Ok(.())
-	}
-	if baseType == "Bool" {
-		if (raw.Len() == 4 && raw[0] == b't' && raw[1] == b'r' && raw[2] == b'u' && raw[3] == b'e') ||
-				(raw.Len() == 1 && raw[0] == b'1') {
-			sb.Append("true")
-			return .Ok(.())
-		}
-		if (raw.Len() == 5 && raw[0] == b'f' && raw[1] == b'a' && raw[2] == b'l' && raw[3] == b's' && raw[4] == b'e') ||
-				(raw.Len() == 1 && raw[0] == b'0') {
-			sb.Append("false")
-			return .Ok(.())
-		}
-	}
-	if IsChNumericType(baseType) && IsValidJsonNumberSlice(raw) {
-		sb.Append(String.FromBytes(raw))
-		return .Ok(.())
-	}
-	let decoded = match UnescapeTsvField(raw) {
-		.Ok(s) => s
-		.Err(e) => return .Err(e)
-	}
-	AppendJsonEscaped(sb, decoded)
-	.Ok(.())
 }
 
 fun StripTrailingCr(bs: Slice[U8], start: I64, endExclusive: I64) -> I64 {
@@ -455,10 +480,21 @@ pub fun ParseTsvWithNamesAndTypes(body: String, maxBytes: I64) -> ChResult ! Cli
 	}
 
 	let colCount = columns.Len()
-	let baseTypes = List[String].WithCapacity(colCount)
+	let colIsNum = List[Bool].WithCapacity(colCount)
+	let colIsBool = List[Bool].WithCapacity(colCount)
+	let escapedCols = List[String].WithCapacity(colCount)
 	var ci: I64 = 0
 	for ci < colCount {
-		baseTypes.Push(UnwrapChType(types[ci]))
+		let bt = UnwrapChType(types[ci])
+		colIsNum.Push(IsChNumericType(bt))
+		colIsBool.Push(bt == "Bool")
+		let ksb = StringBuilder.WithCapacity(columns[ci].Len() + 4)
+		if ci > 0 {
+			ksb.AppendByte(b',')
+		}
+		AppendJsonEscaped(ksb, columns[ci])
+		ksb.AppendByte(b':')
+		escapedCols.Push(ksb.Build())
 		ci += 1
 	}
 
@@ -483,12 +519,8 @@ pub fun ParseTsvWithNamesAndTypes(body: String, maxBytes: I64) -> ChResult ! Cli
 						if colIdx >= colCount {
 							return .Err(ClickHouseError.New(.Parse, "TSV row has more columns than header"))
 						}
-						if colIdx > 0 {
-							sb.AppendByte(b',')
-						}
-						AppendJsonEscaped(sb, columns[colIdx])
-						sb.AppendByte(b':')
-						match AppendTsvCellJson(sb, bs[cellStart..j], baseTypes[colIdx]) {
+						sb.Append(escapedCols[colIdx])
+						match AppendTsvCellJsonFromBody(sb, body, bs, cellStart, j, colIsNum[colIdx], colIsBool[colIdx]) {
 							.Ok(_) => .()
 							.Err(e) => return .Err(e)
 						}

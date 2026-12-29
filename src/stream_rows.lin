@@ -19,6 +19,8 @@ pub struct StreamRows {
 	types: List[String]
 	colIsNum: List[Bool]
 	colIsBool: List[Bool]
+	escapedCols: List[String] = []
+	rowSb: StringBuilder = StringBuilder.WithCapacity(256)
 	headerLinesSeen: I64
 	rowsDelivered: I64
 	stopped: Bool
@@ -39,6 +41,8 @@ def StreamRows {
 			types: []
 			colIsNum: []
 			colIsBool: []
+			escapedCols: []
+			rowSb: StringBuilder.WithCapacity(256)
 			headerLinesSeen: 0
 			rowsDelivered: 0
 			stopped: false
@@ -76,6 +80,7 @@ def StreamRows {
 		}
 		if self.headerLinesSeen == 0 {
 			self.columns = try SplitTsvHeaderLine(lineBytes, 0, cleanEnd)
+			self.escapedCols = BuildEscapedTsvColumnPrefixes(self.columns)
 			self.headerLinesSeen = 1
 			return .Ok(false)
 		}
@@ -99,26 +104,21 @@ def StreamRows {
 			return .Err(ClickHouseError.New(.LimitExceeded, "StreamRows exceeded maxRows limit"))
 		}
 
-		let lineStr = String.FromBytes(lineBytes[0..cleanEnd])
-		let bs = lineStr.Bytes()
 		let colCount = self.columns.Len()
-		let sb = StringBuilder.WithCapacity(cleanEnd + colCount * 8 + 16)
+		let sb = self.rowSb
+		sb.Clear()
 		sb.AppendByte(b'{')
 
 		var colIdx: I64 = 0
 		var cellStart: I64 = 0
 		var i: I64 = 0
-		for i <= bs.Len() {
-			if i == bs.Len() || bs[i] == b'\t' {
+		for i <= cleanEnd {
+			if i == cleanEnd || lineBytes[i] == b'\t' {
 				if colIdx >= colCount {
 					return .Err(ClickHouseError.New(.Parse, "TSV data row has more columns than header"))
 				}
-				if colIdx > 0 {
-					sb.AppendByte(b',')
-				}
-				AppendJsonEscaped(sb, self.columns[colIdx])
-				sb.AppendByte(b':')
-				try AppendTsvCellJsonFromBody(sb, lineStr, bs, cellStart, i, self.colIsNum[colIdx], self.colIsBool[colIdx])
+				sb.Append(self.escapedCols[colIdx])
+				try AppendTsvCellJsonSlice(sb, lineBytes, cellStart, i, self.colIsNum[colIdx], self.colIsBool[colIdx])
 				colIdx += 1
 				cellStart = i + 1
 			}
@@ -155,8 +155,9 @@ def StreamRows {
 				if self.rowsDelivered >= self.maxRows {
 					return .Err(ClickHouseError.New(.LimitExceeded, "StreamRows exceeded maxRows limit"))
 				}
-				let rowStr = String.FromBytes(lineBytes[tr.0..tr.1])
-				try ValidateJsonObject(rowStr, .Parse)
+				let rowSlice = lineBytes[tr.0..tr.1]
+				try ValidateJsonObjectBytes(rowSlice, .Parse)
+				let rowStr = String.FromBytes(rowSlice)
 				self.rowsDelivered += 1
 				let keepGoing = try onRow(rowStr)
 				if !keepGoing {

@@ -1,0 +1,226 @@
+@file:When(BuildTarget.IS_TEST)
+
+import gzip
+import std.testing
+
+@Test
+fun TestJsonObjectFastValidatorStrictParity(t: ^testing.Test) {
+	// Valid cases: primitives, nested arrays/objects, standard escapes, unicode escapes, non-ASCII UTF-8.
+	let valid = [
+		"{}",
+		#"{"a":1,"b":-0,"c":1.25e-10,"d":1E+5,"e":true,"f":false,"g":null}"#,
+		#"{"s":"hello\n\r\t\"\\\/\b\fworld","arr":[1,[2,3],{"k":"v"}]}"#,
+		#"{"u":"\u4e2d\u6587","emoji":"\uD83D\uDE00","utf8":"日本語"}"#,
+	]
+	for v in valid {
+		t.Assert(ParseJsonEachRow(v + "\n", 4096).IsOk(), "expected valid JSON object: " + v)
+	}
+
+	// Wide object (>24 keys -> fallback path) passes when unique, fails on duplicate key #25.
+	let wideSb = StringBuilder.WithCapacity(512)
+	wideSb.AppendByte(b'{')
+	var i: I64 = 0
+	for i < 30 {
+		if i > 0 {
+			wideSb.AppendByte(b',')
+		}
+		wideSb.Append("\"k")
+		wideSb.AppendI64(i)
+		wideSb.Append("\":")
+		wideSb.AppendI64(i)
+		i += 1
+	}
+	let wideUnique = wideSb.Build() + "}\n"
+	t.Assert(ParseJsonEachRow(wideUnique, 4096).IsOk(), "wide unique object must pass")
+	let wideDup = wideUnique.Slice(0, wideUnique.Len() - 2) + #","k0":999}"# + "\n"
+	match ParseJsonEachRow(wideDup, 4096) {
+		.Ok(_) => t.Fail("wide duplicate key must fail")
+		.Err(e) => t.Equal(e.KindName(), "Parse")
+	}
+
+	// Duplicate keys (fast path, nested, and escaped-key fallback).
+	let invalid = [
+		#"{"a":1,"a":2}"#,
+		#"{"x":{"k":1,"k":2}}"#,
+		#"{"a":1,"\u0061":2}"#,
+		#"{"a":1,}"#,
+		#"{"a":[1,]}"#,
+		#"{"a":01}"#,
+		#"{"a":1.}"#,
+		#"{"a":1e}"#,
+		#"{"a":-}"#,
+		#"{"a":tru}"#,
+		#"{"a":fals}"#,
+		#"{"a":nul}"#,
+		#"{"a":"\x"}"#,
+		#"{"a":"\uZZZZ"}"#,
+		"42",
+		#""hello""#,
+	]
+	for bad in invalid {
+		match ParseJsonEachRow(bad + "\n", 4096) {
+			.Ok(_) => t.Fail("expected invalid JSONEachRow to fail: " + bad)
+			.Err(e) => t.Equal(e.KindName(), "Parse")
+		}
+	}
+
+	// Array nesting depth cap: 128 passes, 129 fails with LimitExceeded.
+	let arr128 = #"{"a":"# + "[".Repeat(127) + "1" + "]".Repeat(127) + "}\n"
+	t.Assert(ParseJsonEachRow(arr128, 4096).IsOk(), "array depth 128 must pass")
+	let arr129 = #"{"a":"# + "[".Repeat(128) + "1" + "]".Repeat(128) + "}\n"
+	match ParseJsonEachRow(arr129, 4096) {
+		.Ok(_) => t.Fail("array depth 129 must fail")
+		.Err(e) => t.Equal(e.KindName(), "LimitExceeded")
+	}
+}
+
+@Test
+fun TestIntoAndToBuilderParity(t: ^testing.Test) {
+	// 1. ParseJsonEachRowInto reuse & parity
+	let payload = "{\"id\":1,\"ok\":true}\r\n\n  {\"id\":2,\"ok\":false}  \n"
+	let expectedRows = match ParseJsonEachRow(payload, 4096) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("ParseJsonEachRow failed: " + e.ToString())
+			return
+		}
+	}
+	let reusedRows: List[String] = ["stale-row"]
+	let cnt = match ParseJsonEachRowInto(payload, 4096, reusedRows) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("ParseJsonEachRowInto failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(cnt, expectedRows.Len())
+	t.Equal(reusedRows[0], expectedRows[0])
+	t.Equal(reusedRows[1], expectedRows[1])
+
+	// 2. EncodeJsonEachRowBatchInto parity (raw + gzip)
+	let rawOut: List[U8] = [1u8, 2u8, 3u8]
+	match EncodeJsonEachRowBatchInto(expectedRows, false, rawOut) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("EncodeJsonEachRowBatchInto raw failed: " + e.ToString())
+			return
+		}
+	}
+	let rawDirect = match EncodeJsonEachRowBatch(expectedRows, false) {
+		.Ok(b) => b
+		.Err(_) => return
+	}
+	t.Equal(String.FromBytes(rawOut.AsSlice()), String.FromBytes(rawDirect.AsSlice()))
+
+	let gzOut: List[U8] = []
+	match EncodeJsonEachRowBatchInto(expectedRows, true, gzOut) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("EncodeJsonEachRowBatchInto gzip failed: " + e.ToString())
+			return
+		}
+	}
+	let decGz = match gzip.GzipDecompress(gzOut) {
+		.Ok(d) => String.FromBytes(d.AsSlice())
+		.Err(e) => {
+			t.Fail("gzip decompress failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(decGz, String.FromBytes(rawDirect.AsSlice()))
+
+	// 3. BuildQueryUrlToBuilder parity (0, 1, multi params)
+	let sb = StringBuilder.WithCapacity(128)
+	let p0 = Map[String, String].New()
+	let p1 = Map[String, String].New()
+	p1.Set("only", "a b/c")
+	let pMulti = Map[String, String].New()
+	pMulti.Set("z_key", "1+2")
+	pMulti.Set("a_key", "x&y=z")
+	let pSets = [p0, p1, pMulti]
+	for ps in pSets {
+		let directUrl = match BuildQueryUrl("http://127.0.0.1:8123///", ps, true, "sess 1") {
+			.Ok(u) => u
+			.Err(e) => {
+				t.Fail("BuildQueryUrl failed: " + e.ToString())
+				return
+			}
+		}
+		sb.Clear()
+		match BuildQueryUrlToBuilder("http://127.0.0.1:8123///", ps, true, "sess 1", sb) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail("BuildQueryUrlToBuilder failed: " + e.ToString())
+				return
+			}
+		}
+		t.Equal(sb.Build(), directUrl)
+	}
+
+	// 4. EncodeNativeBlockPacketInto parity across unrolled batch + tail row counts (0, 1, 7, 8, 9, 17)
+	let rowCounts = [0, 1, 7, 8, 9, 17]
+	let limits = NativeCodecLimits.Default()
+	let pktBuf: List[U8] = List[U8].WithCapacity(1024)
+	for rc in rowCounts {
+		let uCol = List[U64].WithCapacity(rc)
+		let iCol = List[I64].WithCapacity(rc)
+		let fCol = List[F64].WithCapacity(rc)
+		let sCol = List[String].WithCapacity(rc)
+		var r: I64 = 0
+		for r < rc {
+			uCol.Push(r as U64 * 1000000007u64 + 1u64)
+			iCol.Push(r * -97 + 13)
+			fCol.Push(r as F64 * 1.5 - 3.25)
+			sCol.Push("row_" + r.ToString())
+			r += 1
+		}
+		let blk = NativeBlock{
+			columns: [
+				NamedNativeColumn{ name: "u"; data: .UInt64(uCol) },
+				NamedNativeColumn{ name: "i"; data: .Int64(iCol) },
+				NamedNativeColumn{ name: "f"; data: .Float64(fCol) },
+				NamedNativeColumn{ name: "s"; data: .Str(sCol) },
+			]
+		}
+		match EncodeNativeBlockPacketInto(NATIVE_SERVER_DATA, blk, pktBuf) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail("EncodeNativeBlockPacketInto failed: " + e.ToString())
+				return
+			}
+		}
+		let decoded = match DecodeServerPacket(pktBuf.AsSlice(), 0, limits) {
+			.Ok(p) => p
+			.Err(e) => {
+				t.Fail("DecodeServerPacket failed: " + e.ToString())
+				return
+			}
+		}
+		t.Equal(decoded.1, pktBuf.Len())
+		match decoded.0 {
+			.Data(outBlk) => {
+				t.Equal(outBlk.columns.Len(), 4)
+				t.Equal(outBlk.columns[0].data.Len(), rc)
+				if rc > 0 {
+					match outBlk.columns[0].data {
+						.UInt64(xs) => t.Equal(xs[rc - 1], uCol[rc - 1])
+						_ => t.Fail("expected UInt64")
+					}
+					match outBlk.columns[1].data {
+						.Int64(xs) => t.Equal(xs[rc - 1], iCol[rc - 1])
+						_ => t.Fail("expected Int64")
+					}
+					match outBlk.columns[2].data {
+						.Float64(xs) => t.Equal(xs[rc - 1].ToBits(), fCol[rc - 1].ToBits())
+						_ => t.Fail("expected Float64")
+					}
+					match outBlk.columns[3].data {
+						.Str(xs) => t.Equal(xs[rc - 1], sCol[rc - 1])
+						_ => t.Fail("expected Str")
+					}
+				}
+			}
+			_ => t.Fail("expected Data packet")
+		}
+	}
+}

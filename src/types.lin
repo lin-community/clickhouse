@@ -316,37 +316,42 @@ pub fun UrlEncodeComponent(s: String) -> String {
 /// Appends RFC 3986 percent-encoded bytes directly into an existing `StringBuilder`.
 fun AppendUrlEncoded(sb: StringBuilder, s: String) {
 	let bs = s.Bytes()
+	let n = bs.Len()
 	var segStart: I64 = 0
 	var i: I64 = 0
-	for i < bs.Len() {
+	for i < n {
 		let b = bs[i]
 		if !IsUnreservedUrlByte(b) {
 			if i > segStart {
-				sb.Append(String.FromBytes(bs[segStart..i]))
+				sb.AppendSlice(bs[segStart..i])
 			}
 			sb.AppendByte(b'%')
 			sb.AppendByte(HEX_UPPER[(b >> 4) as I64])
-			sb.AppendByte(HEX_UPPER[(b & (0x0F as U8)) as I64])
+			sb.AppendByte(HEX_UPPER[(b & 0x0Fu8) as I64])
 			segStart = i + 1
 		}
 		i += 1
 	}
-	if bs.Len() > segStart {
-		sb.Append(String.FromBytes(bs[segStart..bs.Len()]))
+	if n > segStart {
+		sb.AppendSlice(bs[segStart..n])
 	}
 }
 
-/// Builds a ClickHouse query URL with validated `param_<name>=<encoded>` bindings,
-/// optional `readonly=1`, and optional `session_id=<encoded>`.
-pub fun BuildQueryUrl(
+/// Appends a ClickHouse query URL with validated `param_<name>=<encoded>` bindings,
+/// optional `readonly=1`, and optional `session_id=<encoded>` into `sb` without clearing `sb` first.
+pub fun BuildQueryUrlToBuilder(
 	baseUrl: String,
 	params: Map[String, String],
 	readonly: Bool,
 	sessionId: String,
-) -> String ! ClickHouseError {
-	let norm = NormalizeBaseUrl(baseUrl)
-	let sb = StringBuilder.WithCapacity(norm.Len() + 64)
-	sb.Append(norm)
+	sb: StringBuilder,
+) -> Unit ! ClickHouseError {
+	let baseBytes = baseUrl.Bytes()
+	var baseEnd = baseBytes.Len()
+	for baseEnd > 0 && baseBytes[baseEnd - 1] == b'/' {
+		baseEnd -= 1
+	}
+	sb.AppendSlice(baseBytes[0..baseEnd])
 	sb.AppendByte(b'/')
 	var hasQuery = false
 	if readonly {
@@ -357,12 +362,26 @@ pub fun BuildQueryUrl(
 		if !ValidateHeaderSafe(sessionId) {
 			return .Err(ClickHouseError.New(.InvalidConfig, "sessionId contains invalid control bytes"))
 		}
-		sb.AppendByte(if hasQuery { b'&' } else { b'?' })
-		sb.Append("session_id=")
+		sb.Append(if hasQuery {
+			"&session_id="
+		} else {
+			"?session_id="
+		})
 		AppendUrlEncoded(sb, sessionId)
 		hasQuery = true
 	}
-	if params.Len() > 0 {
+	let pLen = params.Len()
+	if pLen == 1 {
+		for k, v in params {
+			if !ValidateParamName(k) {
+				return .Err(ClickHouseError.New(.InvalidConfig, "invalid query parameter name: " + k))
+			}
+			sb.Append(if hasQuery { "&param_" } else { "?param_" })
+			sb.Append(k)
+			sb.AppendByte(b'=')
+			AppendUrlEncoded(sb, v)
+		}
+	} else if pLen > 1 {
 		let keys = params.Keys()
 		keys.Sort()
 		var i: I64 = 0
@@ -371,8 +390,7 @@ pub fun BuildQueryUrl(
 			if !ValidateParamName(k) {
 				return .Err(ClickHouseError.New(.InvalidConfig, "invalid query parameter name: " + k))
 			}
-			sb.AppendByte(if hasQuery { b'&' } else { b'?' })
-			sb.Append("param_")
+			sb.Append(if hasQuery { "&param_" } else { "?param_" })
 			sb.Append(k)
 			sb.AppendByte(b'=')
 			if let .Some(v) = params.Get(k) {
@@ -382,6 +400,19 @@ pub fun BuildQueryUrl(
 			i += 1
 		}
 	}
+	.Ok(.())
+}
+
+/// Builds a ClickHouse query URL with validated `param_<name>=<encoded>` bindings,
+/// optional `readonly=1`, and optional `session_id=<encoded>`.
+pub fun BuildQueryUrl(
+	baseUrl: String,
+	params: Map[String, String],
+	readonly: Bool,
+	sessionId: String,
+) -> String ! ClickHouseError {
+	let sb = StringBuilder.WithCapacity(baseUrl.Len() + sessionId.Len() + params.Len() * 48 + 32)
+	try BuildQueryUrlToBuilder(baseUrl, params, readonly, sessionId, sb)
 	.Ok(sb.Build())
 }
 

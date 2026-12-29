@@ -103,16 +103,44 @@ pub fun DecodeUvarint(data: Slice[U8], pos: I64) -> struct(U64, I64) ! ClickHous
 	.Err(ClickHouseError.New(.Parse, "native: truncated or oversized LEB128 varint"))
 }
 
+@NoGC
+fun PutU64LEAt(buf: Slice[U8], off: I64, v: U64) {
+	buf[off] = (v & 0xFFu64) as U8
+	buf[off + 1] = ((v >> 8u64) & 0xFFu64) as U8
+	buf[off + 2] = ((v >> 16u64) & 0xFFu64) as U8
+	buf[off + 3] = ((v >> 24u64) & 0xFFu64) as U8
+	buf[off + 4] = ((v >> 32u64) & 0xFFu64) as U8
+	buf[off + 5] = ((v >> 40u64) & 0xFFu64) as U8
+	buf[off + 6] = ((v >> 48u64) & 0xFFu64) as U8
+	buf[off + 7] = ((v >> 56u64) & 0xFFu64) as U8
+}
+
+@NoGC
+fun ReadU64LEAt(data: Slice[U8], off: I64) -> U64 {
+	let b0 = data[off] as U64
+	let b1 = data[off + 1] as U64
+	let b2 = data[off + 2] as U64
+	let b3 = data[off + 3] as U64
+	let b4 = data[off + 4] as U64
+	let b5 = data[off + 5] as U64
+	let b6 = data[off + 6] as U64
+	let b7 = data[off + 7] as U64
+	b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64) | (b4 << 32u64) | (b5 << 40u64) | (b6 << 48u64) | (b7 << 56u64)
+}
+
 fun WriteU32LE(out: List[U8], v: U32) {
-	out.Push((v & 0xFFu32) as U8)
-	out.Push(((v >> 8u32) & 0xFFu32) as U8)
-	out.Push(((v >> 16u32) & 0xFFu32) as U8)
-	out.Push(((v >> 24u32) & 0xFFu32) as U8)
+	var buf = Array[U8, 4].Zero()
+	buf[0] = (v & 0xFFu32) as U8
+	buf[1] = ((v >> 8u32) & 0xFFu32) as U8
+	buf[2] = ((v >> 16u32) & 0xFFu32) as U8
+	buf[3] = ((v >> 24u32) & 0xFFu32) as U8
+	out.AppendSlice(buf.AsSlice())
 }
 
 fun WriteU64LE(out: List[U8], v: U64) {
-	WriteU32LE(out, (v & 0xFFFFFFFFu64) as U32)
-	WriteU32LE(out, ((v >> 32u64) & 0xFFFFFFFFu64) as U32)
+	let buf = Array[U8, 8].Zero()
+	PutU64LEAt(buf.AsSlice(), 0, v)
+	out.AppendSlice(buf.AsSlice())
 }
 
 fun ReadU8Checked(data: Slice[U8], pos: I64) -> struct(U8, I64) ! ClickHouseError {
@@ -434,8 +462,8 @@ pub struct NativeBlock {
 	pub columns: List[NamedNativeColumn] = []
 }
 
-/// Encodes a ClickHouse Native `Data` block packet (packetType = `NATIVE_SERVER_DATA` or `NATIVE_CLIENT_DATA`).
-pub fun EncodeNativeBlockPacket(packetType: U64, block: NativeBlock) -> List[U8] ! ClickHouseError {
+/// Encodes a ClickHouse Native `Data` block packet into `out` (clearing `out` first).
+pub fun EncodeNativeBlockPacketInto(packetType: U64, block: NativeBlock, out: List[U8]) -> Unit ! ClickHouseError {
 	let colCount = block.columns.Len()
 	let rowCount = if colCount > 0 {
 		block.columns[0].data.Len()
@@ -450,7 +478,8 @@ pub fun EncodeNativeBlockPacket(packetType: U64, block: NativeBlock) -> List[U8]
 		ci += 1
 	}
 
-	let out = List[U8].WithCapacity(64 + colCount * (16 + rowCount * 8))
+	out.Clear()
+	out.Reserve(64 + colCount * (16 + rowCount * 8))
 	EncodeUvarint(out, packetType)
 	WriteChString(out, block.tempTable)
 	// BlockInfo: field 1 = is_overflows (U8), field 2 = bucket_num (I32LE), 0 = end
@@ -463,6 +492,8 @@ pub fun EncodeNativeBlockPacket(packetType: U64, block: NativeBlock) -> List[U8]
 	EncodeUvarint(out, colCount as U64)
 	EncodeUvarint(out, rowCount as U64)
 
+	let chunk = Array[U8, 64].Zero()
+	let chunkSlice = chunk.AsSlice()
 	ci = 0
 	for ci < colCount {
 		let col = block.columns[ci]
@@ -470,18 +501,81 @@ pub fun EncodeNativeBlockPacket(packetType: U64, block: NativeBlock) -> List[U8]
 		WriteChString(out, col.data.TypeName())
 		match col.data {
 			.UInt64(xs) => {
-				for v in xs {
-					WriteU64LE(out, v)
+				let n = xs.Len()
+				out.Reserve(n * 8)
+				var ri: I64 = 0
+				for ri + 8 <= n {
+					PutU64LEAt(chunkSlice, 0, xs[ri])
+					PutU64LEAt(chunkSlice, 8, xs[ri + 1])
+					PutU64LEAt(chunkSlice, 16, xs[ri + 2])
+					PutU64LEAt(chunkSlice, 24, xs[ri + 3])
+					PutU64LEAt(chunkSlice, 32, xs[ri + 4])
+					PutU64LEAt(chunkSlice, 40, xs[ri + 5])
+					PutU64LEAt(chunkSlice, 48, xs[ri + 6])
+					PutU64LEAt(chunkSlice, 56, xs[ri + 7])
+					out.AppendSlice(chunkSlice)
+					ri += 8
+				}
+				var rem: I64 = 0
+				for ri < n {
+					PutU64LEAt(chunkSlice, rem, xs[ri])
+					rem += 8
+					ri += 1
+				}
+				if rem > 0 {
+					out.AppendSlice(chunkSlice[0..rem])
 				}
 			}
 			.Int64(xs) => {
-				for v in xs {
-					WriteU64LE(out, v as U64)
+				let n = xs.Len()
+				out.Reserve(n * 8)
+				var ri: I64 = 0
+				for ri + 8 <= n {
+					PutU64LEAt(chunkSlice, 0, xs[ri] as U64)
+					PutU64LEAt(chunkSlice, 8, xs[ri + 1] as U64)
+					PutU64LEAt(chunkSlice, 16, xs[ri + 2] as U64)
+					PutU64LEAt(chunkSlice, 24, xs[ri + 3] as U64)
+					PutU64LEAt(chunkSlice, 32, xs[ri + 4] as U64)
+					PutU64LEAt(chunkSlice, 40, xs[ri + 5] as U64)
+					PutU64LEAt(chunkSlice, 48, xs[ri + 6] as U64)
+					PutU64LEAt(chunkSlice, 56, xs[ri + 7] as U64)
+					out.AppendSlice(chunkSlice)
+					ri += 8
+				}
+				var rem: I64 = 0
+				for ri < n {
+					PutU64LEAt(chunkSlice, rem, xs[ri] as U64)
+					rem += 8
+					ri += 1
+				}
+				if rem > 0 {
+					out.AppendSlice(chunkSlice[0..rem])
 				}
 			}
 			.Float64(xs) => {
-				for v in xs {
-					WriteU64LE(out, v.ToBits())
+				let n = xs.Len()
+				out.Reserve(n * 8)
+				var ri: I64 = 0
+				for ri + 8 <= n {
+					PutU64LEAt(chunkSlice, 0, xs[ri].ToBits())
+					PutU64LEAt(chunkSlice, 8, xs[ri + 1].ToBits())
+					PutU64LEAt(chunkSlice, 16, xs[ri + 2].ToBits())
+					PutU64LEAt(chunkSlice, 24, xs[ri + 3].ToBits())
+					PutU64LEAt(chunkSlice, 32, xs[ri + 4].ToBits())
+					PutU64LEAt(chunkSlice, 40, xs[ri + 5].ToBits())
+					PutU64LEAt(chunkSlice, 48, xs[ri + 6].ToBits())
+					PutU64LEAt(chunkSlice, 56, xs[ri + 7].ToBits())
+					out.AppendSlice(chunkSlice)
+					ri += 8
+				}
+				var rem: I64 = 0
+				for ri < n {
+					PutU64LEAt(chunkSlice, rem, xs[ri].ToBits())
+					rem += 8
+					ri += 1
+				}
+				if rem > 0 {
+					out.AppendSlice(chunkSlice[0..rem])
 				}
 			}
 			.Str(xs) => {
@@ -492,6 +586,19 @@ pub fun EncodeNativeBlockPacket(packetType: U64, block: NativeBlock) -> List[U8]
 		}
 		ci += 1
 	}
+	.Ok(.())
+}
+
+/// Encodes a ClickHouse Native `Data` block packet (packetType = `NATIVE_SERVER_DATA` or `NATIVE_CLIENT_DATA`).
+pub fun EncodeNativeBlockPacket(packetType: U64, block: NativeBlock) -> List[U8] ! ClickHouseError {
+	let colCount = block.columns.Len()
+	let rowCount = if colCount > 0 {
+		block.columns[0].data.Len()
+	} else {
+		0
+	}
+	let out = List[U8].WithCapacity(64 + colCount * (16 + rowCount * 8))
+	try EncodeNativeBlockPacketInto(packetType, block, out)
 	.Ok(out)
 }
 
@@ -560,9 +667,8 @@ pub fun DecodeNativeBlockBody(
 			let vals = List[U64].WithCapacity(numRows)
 			var ri: I64 = 0
 			for ri < numRows {
-				let vp = try ReadU64LEChecked(data, cur)
-				vals.Push(vp.0)
-				cur = vp.1
+				vals.Push(ReadU64LEAt(data, cur))
+				cur += 8
 				ri += 1
 			}
 			columns.Push(NamedNativeColumn{ name: pName.0; data: .UInt64(vals) })
@@ -573,9 +679,8 @@ pub fun DecodeNativeBlockBody(
 			let vals = List[I64].WithCapacity(numRows)
 			var ri: I64 = 0
 			for ri < numRows {
-				let vp = try ReadU64LEChecked(data, cur)
-				vals.Push(vp.0 as I64)
-				cur = vp.1
+				vals.Push(ReadU64LEAt(data, cur) as I64)
+				cur += 8
 				ri += 1
 			}
 			columns.Push(NamedNativeColumn{ name: pName.0; data: .Int64(vals) })
@@ -586,9 +691,8 @@ pub fun DecodeNativeBlockBody(
 			let vals = List[F64].WithCapacity(numRows)
 			var ri: I64 = 0
 			for ri < numRows {
-				let vp = try ReadU64LEChecked(data, cur)
-				vals.Push(F64.FromBits(vp.0))
-				cur = vp.1
+				vals.Push(F64.FromBits(ReadU64LEAt(data, cur)))
+				cur += 8
 				ri += 1
 			}
 			columns.Push(NamedNativeColumn{ name: pName.0; data: .Float64(vals) })

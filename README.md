@@ -10,8 +10,8 @@ Lightweight pure-Lin ClickHouse HTTP & Native TCP protocol client built on `grov
 - **Streaming `StreamRows` Cursor**: Incremental chunk-safe `JSONEachRow` and `TabSeparatedWithNamesAndTypes` line parser with bounded line buffer and callback early termination.
 - **Multi-Endpoint `ClusterClient` & `EndpointPool`**: Thread-safe (`std.sync.RwLock`) round-robin load balancing with unhealthy-node cooldown and automatic failover on transport/timeout/5xx errors.
 - **Parameterized Queries**: Binds typed placeholders using validated `?param_<name>=<url-encoded>` query parameters (`[A-Za-z_][A-Za-z0-9_]{0,63}`) with zero SQL string interpolation.
-- **Bounded Format Parsers**: Strict `JSONEachRow` (`maxDepth = 128`, duplicate key rejection via `std.json`) and `TabSeparatedWithNamesAndTypes` (`ChResult { columns, types, rowsJson }`) parsers enforcing byte, row, and column budgets.
-- **Gzip Batch Inserts**: `InsertJsonEachRow` validates every row as single-line JSON (rejecting embedded `\r`/`\n`/`\0`) and compresses payloads with RFC 1952 `gzip` when `useGzip = true`.
+- **Bounded Format Parsers**: Strict `JSONEachRow` (`maxDepth = 128`, duplicate key rejection via zero-alloc RFC 8259 fast-path + `std.json` fallback, plus reusable `ParseJsonEachRowInto`) and `TabSeparatedWithNamesAndTypes` (`ChResult { columns, types, rowsJson }`, contiguous-buffer row slicing) parsers enforcing byte, row, and column budgets.
+- **Gzip Batch Inserts**: `InsertJsonEachRow` / `EncodeJsonEachRowBatchInto` validates every row as single-line JSON (rejecting embedded `\r`/`\n`/`\0`) in a single pass and compresses payloads with RFC 1952 `gzip` when `useGzip = true`.
 - **Session & Security Hardening**: Strictly restricts `baseUrl` to `http://` or `https://` (no userinfo, query string, fragment, or control bytes), validates `table` identifiers (`[A-Za-z_][A-Za-z0-9_.]{0,127}` without `..`/trailing `.`), sends `X-ClickHouse-Database`/`User`/`Key` headers, supports `readonly=1` mode, and disables HTTP redirects (`followRedirects = false`).
 - **Offline CI & Cross-Target Ready**: Transport code in `src/client.lin` is isolated behind `@file:When(BuildTarget.HAS_NET)`. All tests use an ephemeral loopback (`:0`) mock HTTP server with zero external network dependency.
 
@@ -19,10 +19,10 @@ Lightweight pure-Lin ClickHouse HTTP & Native TCP protocol client built on `grov
 
 ```toml
 [dependencies]
-"lin-community/clickhouse" = "0.1.3"
+"lin-community/clickhouse" = "0.1.5"
 ```
 
-Requires Lin `>=0.22.0`. Dependencies: `lin-community/grove >= 0.7.0` (`features = ["http"]`), `lin-community/gzip >= 0.3.0`.
+Requires Lin `>=0.22.0-rc.1`. Dependencies: `lin-community/grove >= 0.7.0` (`features = ["http"]`), `lin-community/gzip >= 0.3.0`.
 
 ## Quick Start
 
@@ -75,19 +75,24 @@ pub fun Main() -> I64 {
 - Client (`HAS_NET`): `ClickHouseClient.New(cfg)`, `Ping(self)`, `QueryJsonEachRow(self, sql, params)`, `QueryTsv(self, sql, params)`, `InsertJsonEachRow(self, table, rowsJson)`, `Close(self)`
 - Cluster failover: `DEFAULT_FAILOVER_COOLDOWN_MS`, `EndpointPool` (`New`, `Endpoints`, `HealthyCountAt`, `SelectNextAt`, `MarkFailureAt`, `MarkSuccess`), `IsClusterFailoverError`, `ClusterClient` (`New`, `HealthyCount`, `Ping`, `QueryJsonEachRow`, `QueryTsv`, `InsertJsonEachRow`, `Close`)
 - Streaming cursor (Sans-IO): `StreamFormat` (`JsonEachRow`, `TabSeparatedWithNamesAndTypes`), `StreamRows` (`New`, `Columns`, `Types`, `RowsDelivered`, `IsStopped`, `Feed`, `Finish`)
-- Native TCP wire codec (Sans-IO): `NativeCodecLimits`, `EncodeUvarint`, `DecodeUvarint`, `WriteChString`, `ReadChString`, `ClientHello`, `ServerHello`, `EncodeClientHello`, `DecodeClientHelloBody`, `EncodeServerHello`, `DecodeServerHelloBody`, `ClientQuery`, `EncodeClientQuery`, `DecodeClientQueryBody`, `NativeColumn`, `NamedNativeColumn`, `NativeBlock`, `EncodeNativeBlockPacket`, `DecodeNativeBlockBody`, `ServerProgress`, `ServerException`, `ServerPacket`, `EncodeServerProgress`, `EncodeServerException`, `EncodeServerEndOfStream`, `DecodeServerPacket`
-- Helpers (Sans-IO): `ValidateBaseUrl`, `ValidateConfig`, `ValidateTableName`, `ValidateParamName`, `ValidateHeaderSafe`, `NormalizeBaseUrl`, `UrlEncodeComponent`, `BuildQueryUrl`, `BuildInsertUrl`, `BuildPingUrl`, `EnsureFormat`, `ParseClickHouseError`, `ParseJsonEachRow`, `ParseTsvWithNamesAndTypes`, `EncodeJsonEachRowBatch`
+- Native TCP wire codec (Sans-IO): `NativeCodecLimits`, `EncodeUvarint`, `DecodeUvarint`, `WriteChString`, `ReadChString`, `ClientHello`, `ServerHello`, `EncodeClientHello`, `DecodeClientHelloBody`, `EncodeServerHello`, `DecodeServerHelloBody`, `ClientQuery`, `EncodeClientQuery`, `DecodeClientQueryBody`, `NativeColumn`, `NamedNativeColumn`, `NativeBlock`, `EncodeNativeBlockPacket`, `EncodeNativeBlockPacketInto`, `DecodeNativeBlockBody`, `ServerProgress`, `ServerException`, `ServerPacket`, `EncodeServerProgress`, `EncodeServerException`, `EncodeServerEndOfStream`, `DecodeServerPacket`
+- Helpers (Sans-IO): `ValidateBaseUrl`, `ValidateConfig`, `ValidateTableName`, `ValidateParamName`, `ValidateHeaderSafe`, `NormalizeBaseUrl`, `UrlEncodeComponent`, `BuildQueryUrl`, `BuildQueryUrlToBuilder`, `BuildInsertUrl`, `BuildPingUrl`, `EnsureFormat`, `ParseClickHouseError`, `ParseJsonEachRow`, `ParseJsonEachRowInto`, `ParseTsvWithNamesAndTypes`, `EncodeJsonEachRowBatch`, `EncodeJsonEachRowBatchInto`
 
-## Performance Baselines
+## Benchmarks (`Lin 0.22.0-rc.1`, Apple M6 `aarch64-macos`, `samples=5, time=200ms`)
 
-Measured with `lin bench . --samples 5 --time 200ms` (`lin 0.20.2`, `aarch64-macos`):
+Measured with `lin bench . --samples 5 --time 200ms`:
 
-| Benchmark | Median | +/- | Throughput | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchParseJsonEachRow1k` | `7.9 ms` | `10.3%` | `6.8 MB/s` | `844.5 KB` | `5010` |
-| `BenchParseTsv1k` | `10.0 ms` | `11.3%` | `1.6 MB/s` | `357.9 KB` | `10925` |
-| `BenchEncodeGzipBatch1k` | `11.0 ms` | `17.8%` | `4.9 MB/s` | `1.6 MB` | `5036` |
-| `BenchBuildParamUrl` | `17.4 us` | `0.8%` | `-` | `1.0 KB` | `20` |
+| Benchmark | `0.1.4` Baseline | `0.1.5` | Speedup | Throughput | Alloc / Op (`0.1.4` → `0.1.5`) |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| `BenchParseJsonEachRow1kInto` (reusable `List[String]`) | `2.0 ms` | **`273.8 us`** | **7.30x** | **`195.9 MB/s`** | `782.0 KB / 4010` → **`0 B / 0`** |
+| `BenchParseJsonEachRow1k` | `2.0 ms` | **`275.2 us`** | **7.27x** | **`194.9 MB/s`** | `782.0 KB / 4010` → **`41.2 KB / 3`** |
+| `BenchEncodeGzipBatch1k` | `3.2 ms` | **`1.4 ms`** | **2.29x** | **`38.7 MB/s`** | `1.4 MB / 4035` → **`643.0 KB / 33`** |
+| `BenchParseTsv1k` | `612.3 us` | **`300.5 us`** | **2.04x** | **`54.0 MB/s`** | `234.7 KB / 3037` → **`83.9 KB / 30`** |
+| `BenchBuildParamUrlToBuilder` (reusable `StringBuilder`) | `3.4 us` | **`1.9 us`** | **1.79x** | `-` | `1.0 KB / 20` → **`115 B / 2`** |
+| `BenchBuildParamUrl` | `3.4 us` | **`2.2 us`** | **1.55x** | `-` | `1.0 KB / 20` → **`402 B / 4`** |
+| `BenchEncodeJsonBatch1kRawInto` (`useGzip=false`, reusable `List[U8]`) | `-` | **`324.4 us`** | `-` | **`165.3 MB/s`** | **`0 B / 0`** |
+| `BenchNativeBlockEncode1kInto` (`1000` rows x 4 cols, reusable `List[U8]`) | `-` | **`106.8 us`** | `-` | **`280.7 MB/s`** | **`0 B / 0`** |
+| `BenchNativeBlockDecode1k` (`1000` rows x 4 cols) | `-` | **`182.8 us`** | `-` | **`164.0 MB/s`** | **`54.8 KB / 994`** |
 
 ## Testing
 
@@ -99,7 +104,7 @@ lin test --no-cache -v .
 lin test --no-cache --race -v .
 ```
 
-Verified on `lin 0.20.2`: `7 passed` (`7.67s`) and `--race -v` `7 passed` (`7.98s`).
+Verified on `Lin 0.22.0-rc.1`: `12 passed` (`1.49s`) and `--race` `12 passed` (`1.80s`), `0 unsafe`, `pure: true`.
 
 ## Known Limitations
 

@@ -71,6 +71,19 @@ fun BenchParseJsonEachRow1k(b: ^testing.Bench) {
 }
 
 @Bench
+fun BenchParseJsonEachRow1kInto(b: ^testing.Bench) {
+	let payload = MakeJsonEachRowPayload(1000)
+	let out = List[String].WithCapacity(1024)
+	b.SetBytes(payload.Len())
+	b.Iter { =>
+		match ParseJsonEachRowInto(payload, DEFAULT_MAX_RESPONSE_BYTES, out) {
+			.Ok(n) => b.Keep(n)
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
 fun BenchParseTsv1k(b: ^testing.Bench) {
 	let payload = MakeTsvPayload(1000)
 	b.SetBytes(payload.Len())
@@ -103,6 +116,20 @@ fun BenchEncodeGzipBatch1k(b: ^testing.Bench) {
 }
 
 @Bench
+fun BenchEncodeJsonBatch1kRawInto(b: ^testing.Bench) {
+	let rows = MakeJsonRows(1000)
+	let out = List[U8].WithCapacity(65536)
+	_ = EncodeJsonEachRowBatchInto(rows, false, out)
+	b.SetBytes(out.Len())
+	b.Iter { =>
+		match EncodeJsonEachRowBatchInto(rows, false, out) {
+			.Ok(_) => b.Keep(out.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
 fun BenchBuildParamUrl(b: ^testing.Bench) {
 	let params = Map[String, String].New()
 	params.Set("tenant_id", "acme-prod/us-east-1")
@@ -112,6 +139,95 @@ fun BenchBuildParamUrl(b: ^testing.Bench) {
 	b.Iter { =>
 		match BuildQueryUrl("http://127.0.0.1:8123", params, true, "sess_01") {
 			.Ok(u) => b.Keep(u.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchBuildParamUrlToBuilder(b: ^testing.Bench) {
+	let params = Map[String, String].New()
+	params.Set("tenant_id", "acme-prod/us-east-1")
+	params.Set("from_ts", "2026-12-01 00:00:00")
+	params.Set("to_ts", "2026-12-23 23:59:59")
+	params.Set("search", "timeout & retry=3")
+	let sb = StringBuilder.WithCapacity(256)
+	b.Iter { =>
+		sb.Clear()
+		match BuildQueryUrlToBuilder("http://127.0.0.1:8123", params, true, "sess_01", sb) {
+			.Ok(_) => b.Keep(sb.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchNativeBlockEncode1kInto(b: ^testing.Bench) {
+	let n: I64 = 1000
+	let uCol = List[U64].WithCapacity(n)
+	let iCol = List[I64].WithCapacity(n)
+	let fCol = List[F64].WithCapacity(n)
+	let sCol = List[String].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		uCol.Push(i as U64)
+		iCol.Push(i * 37 - 500)
+		fCol.Push(i as F64 * 0.25)
+		sCol.Push("acct_" + (i % 16).ToString())
+		i += 1
+	}
+	let blk = NativeBlock{
+		columns: [
+			NamedNativeColumn{ name: "id"; data: .UInt64(uCol) },
+			NamedNativeColumn{ name: "delta"; data: .Int64(iCol) },
+			NamedNativeColumn{ name: "score"; data: .Float64(fCol) },
+			NamedNativeColumn{ name: "tenant"; data: .Str(sCol) },
+		]
+	}
+	let out = List[U8].WithCapacity(40960)
+	_ = EncodeNativeBlockPacketInto(NATIVE_SERVER_DATA, blk, out)
+	b.SetBytes(out.Len())
+	b.Iter { =>
+		match EncodeNativeBlockPacketInto(NATIVE_SERVER_DATA, blk, out) {
+			.Ok(_) => b.Keep(out.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchNativeBlockDecode1k(b: ^testing.Bench) {
+	let n: I64 = 1000
+	let uCol = List[U64].WithCapacity(n)
+	let iCol = List[I64].WithCapacity(n)
+	let fCol = List[F64].WithCapacity(n)
+	let sCol = List[String].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		uCol.Push(i as U64)
+		iCol.Push(i * 37 - 500)
+		fCol.Push(i as F64 * 0.25)
+		sCol.Push("acct_" + (i % 16).ToString())
+		i += 1
+	}
+	let blk = NativeBlock{
+		columns: [
+			NamedNativeColumn{ name: "id"; data: .UInt64(uCol) },
+			NamedNativeColumn{ name: "delta"; data: .Int64(iCol) },
+			NamedNativeColumn{ name: "score"; data: .Float64(fCol) },
+			NamedNativeColumn{ name: "tenant"; data: .Str(sCol) },
+		]
+	}
+	let pkt = match EncodeNativeBlockPacket(NATIVE_SERVER_DATA, blk) {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+	let limits = NativeCodecLimits.Default()
+	let sl = pkt.AsSlice()
+	b.SetBytes(sl.Len())
+	b.Iter { =>
+		match DecodeServerPacket(sl, 0, limits) {
+			.Ok(res) => b.Keep(res.1)
 			.Err(_) => b.Keep(-1)
 		}
 	}

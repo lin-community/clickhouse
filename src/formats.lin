@@ -8,6 +8,17 @@ import std.strings
 const MAX_ERROR_MESSAGE_BYTES: I64 = 1024
 const JSON_HEX_LOWER: Slice[U8] = b"0123456789abcdef"
 
+// Fast JSON validator status codes.
+const JSON_FAST_OK: I64 = 0
+const JSON_FAST_INVALID: I64 = 1
+const JSON_FAST_DEPTH: I64 = 2
+const JSON_FAST_FALLBACK: I64 = 3
+
+struct JsonScanResult {
+	pos: I64
+	status: I64
+}
+
 @NoGC
 fun IsWsByte(b: U8) -> Bool {
 	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
@@ -18,6 +29,7 @@ fun IsDigitByte(b: U8) -> Bool {
 	b >= b'0' && b <= b'9'
 }
 
+@NoGC
 fun TrimRange(bs: Slice[U8], start: I64, endExclusive: I64) -> struct(I64, I64) {
 	var s = start
 	var e = endExclusive
@@ -30,21 +42,24 @@ fun TrimRange(bs: Slice[U8], start: I64, endExclusive: I64) -> struct(I64, I64) 
 	.(s, e)
 }
 
-fun MatchAsciiTailIgnoreCase(bs: Slice[U8], endExclusive: I64, lowerPattern: Slice[U8]) -> Bool {
-	let plen = lowerPattern.Len()
+@NoGC
+fun MatchAsciiTailIgnoreCase(bs: Slice[U8], endExclusive: I64, pattern: Slice[U8]) -> Bool {
+	let plen = pattern.Len()
 	if endExclusive < plen {
 		return false
 	}
 	let start = endExclusive - plen
 	var i: I64 = 0
 	for i < plen {
-		let c = bs[start + i]
-		let lc = if c >= b'A' && c <= b'Z' {
-			c | (0x20 as U8)
-		} else {
-			c
+		var c = bs[start + i]
+		var p = pattern[i]
+		if c >= b'A' && c <= b'Z' {
+			c = c | 0x20u8
 		}
-		if lc != lowerPattern[i] {
+		if p >= b'A' && p <= b'Z' {
+			p = p | 0x20u8
+		}
+		if c != p {
 			return false
 		}
 		i += 1
@@ -63,25 +78,321 @@ pub fun EnsureFormat(sql: String, formatName: String) -> String {
 		end = beforeSemi.1
 	}
 	let core = bs[trimmed.0..end]
-	let fmtLower = formatName.ToAsciiLower().Bytes()
-	if MatchAsciiTailIgnoreCase(core, core.Len(), fmtLower) {
-		let beforeFmt = TrimRange(core, 0, core.Len() - fmtLower.Len())
+	let fmtBytes = formatName.Bytes()
+	if MatchAsciiTailIgnoreCase(core, core.Len(), fmtBytes) {
+		let beforeFmt = TrimRange(core, 0, core.Len() - fmtBytes.Len())
 		if MatchAsciiTailIgnoreCase(core, beforeFmt.1, b"format") {
 			let kwStart = beforeFmt.1 - 6
 			if kwStart == 0 || IsWsByte(core[kwStart - 1]) {
-				return String.FromBytes(core)
+				return if trimmed.0 == 0 && end == bs.Len() {
+					sql
+				} else {
+					String.FromBytes(core)
+				}
 			}
 		}
 	}
-	let sb = StringBuilder.WithCapacity(core.Len() + formatName.Len() + 10)
-	sb.Append(String.FromBytes(core))
+	let sb = StringBuilder.WithCapacity(core.Len() + fmtBytes.Len() + 10)
+	sb.AppendSlice(core)
 	sb.Append("\nFORMAT ")
-	sb.Append(formatName)
+	sb.AppendSlice(fmtBytes)
 	sb.Build()
 }
 
-/// Validates that `row` is a strict RFC 8259 JSON object (`{...}`) within `DEFAULT_MAX_JSON_DEPTH`.
-fun ValidateJsonObject(row: String, invalidKind: ClickHouseErrorKind) -> Unit ! ClickHouseError {
+// --- Zero-alloc strict RFC 8259 JSON object validator with std.json fallback ---
+
+@NoGC
+fun JsonSkipWs(bs: Slice[U8], pos: I64) -> I64 {
+	var p = pos
+	let n = bs.Len()
+	for p < n && IsWsByte(bs[p]) {
+		p += 1
+	}
+	p
+}
+
+@NoGC
+fun SliceRangesEqual(bs: Slice[U8], s1: I64, e1: I64, s2: I64, e2: I64) -> Bool {
+	let len = e1 - s1
+	if len != e2 - s2 {
+		return false
+	}
+	var i: I64 = 0
+	for i < len {
+		if bs[s1 + i] != bs[s2 + i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Scans an unescaped ASCII JSON key starting at `bs[pos] == '"'`.
+/// Returns closing quote index in `pos` with `JSON_FAST_OK`, or `JSON_FAST_FALLBACK` on `\`/non-ASCII.
+@NoGC
+fun ScanFastJsonKey(bs: Slice[U8], pos: I64) -> JsonScanResult {
+	let n = bs.Len()
+	if pos >= n || bs[pos] != b'"' {
+		return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+	}
+	var p = pos + 1
+	for p < n {
+		let b = bs[p]
+		if b == b'"' {
+			return JsonScanResult{ pos: p; status: JSON_FAST_OK }
+		}
+		if b < 0x20u8 {
+			return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+		}
+		if b == b'\\' || b >= 0x80u8 {
+			return JsonScanResult{ pos: -1; status: JSON_FAST_FALLBACK }
+		}
+		p += 1
+	}
+	JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+}
+
+/// Scans a JSON string value starting at `bs[pos] == '"'`.
+/// Validates standard ASCII escapes in-place; falls back to `std.json` for `\uXXXX` or non-ASCII UTF-8.
+@NoGC
+fun ScanFastJsonStringValue(bs: Slice[U8], pos: I64) -> JsonScanResult {
+	let n = bs.Len()
+	if pos >= n || bs[pos] != b'"' {
+		return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+	}
+	var p = pos + 1
+	for p < n {
+		let b = bs[p]
+		if b == b'"' {
+			return JsonScanResult{ pos: p + 1; status: JSON_FAST_OK }
+		}
+		if b < 0x20u8 {
+			return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+		}
+		if b >= 0x80u8 {
+			return JsonScanResult{ pos: -1; status: JSON_FAST_FALLBACK }
+		}
+		if b == b'\\' {
+			p += 1
+			if p >= n {
+				return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+			}
+			let esc = bs[p]
+			if esc == b'"' || esc == b'\\' || esc == b'/' || esc == b'b' || esc == b'f' ||
+					esc == b'n' || esc == b'r' || esc == b't' {
+				p += 1
+			} else if esc == b'u' {
+				return JsonScanResult{ pos: -1; status: JSON_FAST_FALLBACK }
+			} else {
+				return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+			}
+		} else {
+			p += 1
+		}
+	}
+	JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+}
+
+@NoGC
+fun ScanFastJsonNumber(bs: Slice[U8], pos: I64) -> JsonScanResult {
+	let n = bs.Len()
+	var p = pos
+	if p < n && bs[p] == b'-' {
+		p += 1
+	}
+	if p >= n {
+		return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+	}
+	if bs[p] == b'0' {
+		p += 1
+		if p < n && IsDigitByte(bs[p]) {
+			return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+		}
+	} else if bs[p] >= b'1' && bs[p] <= b'9' {
+		p += 1
+		for p < n && IsDigitByte(bs[p]) {
+			p += 1
+		}
+	} else {
+		return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+	}
+	if p < n && bs[p] == b'.' {
+		p += 1
+		if p >= n || !IsDigitByte(bs[p]) {
+			return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+		}
+		for p < n && IsDigitByte(bs[p]) {
+			p += 1
+		}
+	}
+	if p < n && (bs[p] == b'e' || bs[p] == b'E') {
+		p += 1
+		if p < n && (bs[p] == b'+' || bs[p] == b'-') {
+			p += 1
+		}
+		if p >= n || !IsDigitByte(bs[p]) {
+			return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+		}
+		let expStart = p
+		for p < n && IsDigitByte(bs[p]) {
+			p += 1
+		}
+		if p - expStart > 3 {
+			return JsonScanResult{ pos: -1; status: JSON_FAST_FALLBACK }
+		}
+	}
+	if p - pos > 30 {
+		return JsonScanResult{ pos: -1; status: JSON_FAST_FALLBACK }
+	}
+	JsonScanResult{ pos: p; status: JSON_FAST_OK }
+}
+
+@NoGC
+fun ScanFastJsonValue(bs: Slice[U8], pos: I64, depth: I64) -> JsonScanResult {
+	let n = bs.Len()
+	let p = JsonSkipWs(bs, pos)
+	if p >= n {
+		return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+	}
+	let b = bs[p]
+	if b == b'"' {
+		return ScanFastJsonStringValue(bs, p)
+	}
+	if b == b'-' || IsDigitByte(b) {
+		return ScanFastJsonNumber(bs, p)
+	}
+	if b == b't' {
+		if p + 4 <= n && bs[p + 1] == b'r' && bs[p + 2] == b'u' && bs[p + 3] == b'e' {
+			return JsonScanResult{ pos: p + 4; status: JSON_FAST_OK }
+		}
+		return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+	}
+	if b == b'f' {
+		if p + 5 <= n && bs[p + 1] == b'a' && bs[p + 2] == b'l' && bs[p + 3] == b's' && bs[p + 4] == b'e' {
+			return JsonScanResult{ pos: p + 5; status: JSON_FAST_OK }
+		}
+		return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+	}
+	if b == b'n' {
+		if p + 4 <= n && bs[p + 1] == b'u' && bs[p + 2] == b'l' && bs[p + 3] == b'l' {
+			return JsonScanResult{ pos: p + 4; status: JSON_FAST_OK }
+		}
+		return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+	}
+	if b == b'{' {
+		return ScanFastJsonObject(bs, p, depth)
+	}
+	if b == b'[' {
+		if depth + 1 > DEFAULT_MAX_JSON_DEPTH {
+			return JsonScanResult{ pos: -1; status: JSON_FAST_DEPTH }
+		}
+		var cur = JsonSkipWs(bs, p + 1)
+		if cur >= n {
+			return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+		}
+		if bs[cur] == b']' {
+			return JsonScanResult{ pos: cur + 1; status: JSON_FAST_OK }
+		}
+		for true {
+			let vr = ScanFastJsonValue(bs, cur, depth + 1)
+			if vr.status != JSON_FAST_OK {
+				return vr
+			}
+			cur = JsonSkipWs(bs, vr.pos)
+			if cur >= n {
+				return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+			}
+			if bs[cur] == b',' {
+				cur = JsonSkipWs(bs, cur + 1)
+			} else if bs[cur] == b']' {
+				return JsonScanResult{ pos: cur + 1; status: JSON_FAST_OK }
+			} else {
+				return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+			}
+		}
+	}
+	JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+}
+
+@NoGC
+fun ScanFastJsonObject(bs: Slice[U8], pos: I64, depth: I64) -> JsonScanResult {
+	let n = bs.Len()
+	if depth + 1 > DEFAULT_MAX_JSON_DEPTH {
+		return JsonScanResult{ pos: -1; status: JSON_FAST_DEPTH }
+	}
+	var cur = JsonSkipWs(bs, pos + 1)
+	if cur >= n {
+		return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+	}
+	if bs[cur] == b'}' {
+		return JsonScanResult{ pos: cur + 1; status: JSON_FAST_OK }
+	}
+	var keys = Array[U64, 24].Zero()
+	var keyCount: I64 = 0
+	for true {
+		let kr = ScanFastJsonKey(bs, cur)
+		if kr.status != JSON_FAST_OK {
+			return kr
+		}
+		if keyCount >= 24 {
+			return JsonScanResult{ pos: -1; status: JSON_FAST_FALLBACK }
+		}
+		let ks = cur + 1
+		let ke = kr.pos
+		var ki: I64 = 0
+		for ki < keyCount {
+			let packed = keys[ki]
+			let prevS = (packed >> 32u64) as I64
+			let prevE = (packed & 0xFFFFFFFFu64) as I64
+			if SliceRangesEqual(bs, prevS, prevE, ks, ke) {
+				return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+			}
+			ki += 1
+		}
+		keys[keyCount] = ((ks as U64) << 32u64) | ((ke as U64) & 0xFFFFFFFFu64)
+		keyCount += 1
+
+		cur = JsonSkipWs(bs, ke + 1)
+		if cur >= n || bs[cur] != b':' {
+			return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+		}
+		let vr = ScanFastJsonValue(bs, cur + 1, depth + 1)
+		if vr.status != JSON_FAST_OK {
+			return vr
+		}
+		cur = JsonSkipWs(bs, vr.pos)
+		if cur >= n {
+			return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+		}
+		if bs[cur] == b',' {
+			cur = JsonSkipWs(bs, cur + 1)
+		} else if bs[cur] == b'}' {
+			return JsonScanResult{ pos: cur + 1; status: JSON_FAST_OK }
+		} else {
+			return JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+		}
+	}
+	JsonScanResult{ pos: -1; status: JSON_FAST_INVALID }
+}
+
+@NoGC
+fun FastValidateJsonObjectSlice(bs: Slice[U8]) -> I64 {
+	let n = bs.Len()
+	let p = JsonSkipWs(bs, 0)
+	if p >= n || bs[p] != b'{' {
+		return JSON_FAST_INVALID
+	}
+	let r = ScanFastJsonObject(bs, p, 0)
+	if r.status != JSON_FAST_OK {
+		return r.status
+	}
+	if JsonSkipWs(bs, r.pos) != n {
+		return JSON_FAST_INVALID
+	}
+	JSON_FAST_OK
+}
+
+fun ValidateJsonObjectFallback(row: String, invalidKind: ClickHouseErrorKind) -> Unit ! ClickHouseError {
 	let opts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: DEFAULT_MAX_JSON_DEPTH }
 	match json.ParseWith(row, opts) {
 		.Ok(v) => {
@@ -100,9 +411,39 @@ fun ValidateJsonObject(row: String, invalidKind: ClickHouseErrorKind) -> Unit ! 
 	}
 }
 
-/// Parses a bounded ClickHouse `JSONEachRow` response body into validated JSON object strings.
-/// Supports both LF and CRLF line endings and skips blank lines.
-pub fun ParseJsonEachRow(body: String, maxBytes: I64) -> List[String] ! ClickHouseError {
+/// Validates that `row` is a strict RFC 8259 JSON object (`{...}`) within `DEFAULT_MAX_JSON_DEPTH`,
+/// rejecting duplicate keys with zero heap allocations on the common ASCII path.
+fun ValidateJsonObject(row: String, invalidKind: ClickHouseErrorKind) -> Unit ! ClickHouseError {
+	let st = FastValidateJsonObjectSlice(row.Bytes())
+	if st == JSON_FAST_OK {
+		return .Ok(.())
+	}
+	if st == JSON_FAST_DEPTH {
+		return .Err(ClickHouseError.New(.LimitExceeded, "JSONEachRow object exceeds max depth"))
+	}
+	if st == JSON_FAST_INVALID {
+		return .Err(ClickHouseError.New(invalidKind, "invalid JSONEachRow object"))
+	}
+	ValidateJsonObjectFallback(row, invalidKind)
+}
+
+fun ValidateJsonObjectBytes(bs: Slice[U8], invalidKind: ClickHouseErrorKind) -> Unit ! ClickHouseError {
+	let st = FastValidateJsonObjectSlice(bs)
+	if st == JSON_FAST_OK {
+		return .Ok(.())
+	}
+	if st == JSON_FAST_DEPTH {
+		return .Err(ClickHouseError.New(.LimitExceeded, "JSONEachRow object exceeds max depth"))
+	}
+	if st == JSON_FAST_INVALID {
+		return .Err(ClickHouseError.New(invalidKind, "invalid JSONEachRow object"))
+	}
+	ValidateJsonObjectFallback(String.FromBytes(bs), invalidKind)
+}
+
+/// Parses a bounded ClickHouse `JSONEachRow` response body into `out` (clearing `out` first)
+/// and returns the number of rows parsed. Supports both LF and CRLF line endings and skips blank lines.
+pub fun ParseJsonEachRowInto(body: String, maxBytes: I64, out: List[String]) -> I64 ! ClickHouseError {
 	if maxBytes <= 0 {
 		return .Err(ClickHouseError.New(.InvalidConfig, "maxBytes must be > 0"))
 	}
@@ -110,64 +451,160 @@ pub fun ParseJsonEachRow(body: String, maxBytes: I64) -> List[String] ! ClickHou
 	if bs.Len() > maxBytes {
 		return .Err(ClickHouseError.New(.LimitExceeded, "JSONEachRow response exceeds maxResponseBytes limit"))
 	}
-	let rows: List[String] = []
+	out.Clear()
+	let n = bs.Len()
+	if n > 0 {
+		let est = n / 64 + 1
+		out.Reserve(if est > 4096 { 4096 } else { est })
+	}
 	var lineStart: I64 = 0
 	var i: I64 = 0
-	let n = bs.Len()
 	for i <= n {
 		if i == n || bs[i] == b'\n' {
 			let tr = TrimRange(bs, lineStart, i)
 			if tr.0 < tr.1 {
-				if rows.Len() >= DEFAULT_MAX_ROWS {
+				if out.Len() >= DEFAULT_MAX_ROWS {
 					return .Err(ClickHouseError.New(.LimitExceeded, "JSONEachRow row count exceeds limit"))
 				}
+				let lineSlice = bs[tr.0..tr.1]
+				let st = FastValidateJsonObjectSlice(lineSlice)
 				let rowStr = body.Slice(tr.0, tr.1)
-				match ValidateJsonObject(rowStr, .Parse) {
-					.Ok(_) => .()
-					.Err(e) => return .Err(e)
+				if st == JSON_FAST_DEPTH {
+					return .Err(ClickHouseError.New(.LimitExceeded, "JSONEachRow object exceeds max depth"))
+				} else if st == JSON_FAST_INVALID {
+					return .Err(ClickHouseError.New(.Parse, "invalid JSONEachRow object"))
+				} else if st == JSON_FAST_FALLBACK {
+					try ValidateJsonObjectFallback(rowStr, .Parse)
 				}
-				rows.Push(rowStr)
+				out.Push(rowStr)
 			}
 			lineStart = i + 1
 		}
 		i += 1
 	}
+	.Ok(out.Len())
+}
+
+/// Parses a bounded ClickHouse `JSONEachRow` response body into validated JSON object strings.
+/// Supports both LF and CRLF line endings and skips blank lines.
+pub fun ParseJsonEachRow(body: String, maxBytes: I64) -> List[String] ! ClickHouseError {
+	let est = if body.Len() > 0 {
+		let e = body.Len() / 64 + 1
+		if e > 4096 { 4096 } else { e }
+	} else {
+		0
+	}
+	let rows = List[String].WithCapacity(est)
+	_ = try ParseJsonEachRowInto(body, maxBytes, rows)
 	.Ok(rows)
+}
+
+@NoGC
+fun HasNdjsonForbiddenByte(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'\r' || b == b'\n' || b == 0u8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Encodes `rowsJson` as newline-delimited `JSONEachRow` into `out` (clearing `out` first),
+/// optionally compressing with gzip. Rejects rows containing CR, LF, or NUL bytes.
+pub fun EncodeJsonEachRowBatchInto(rowsJson: List[String], useGzip: Bool, out: List[U8]) -> Unit ! ClickHouseError {
+	let count = rowsJson.Len()
+	var estBytes: I64 = 0
+	var i: I64 = 0
+	for i < count {
+		estBytes += rowsJson[i].Len() + 1
+		i += 1
+	}
+	let raw = if useGzip {
+		List[U8].WithCapacity(estBytes)
+	} else {
+		out.Clear()
+		out.Reserve(estBytes)
+		out
+	}
+	i = 0
+	for i < count {
+		let row = rowsJson[i]
+		let bs = row.Bytes()
+		let tr = TrimRange(bs, 0, bs.Len())
+		if tr.0 >= tr.1 {
+			return .Err(ClickHouseError.New(.InvalidConfig, "JSONEachRow row must not be empty"))
+		}
+		if HasNdjsonForbiddenByte(bs) {
+			return .Err(ClickHouseError.New(.InvalidConfig, "JSONEachRow row must not contain CR, LF, or NUL"))
+		}
+		let trimmedSlice = bs[tr.0..tr.1]
+		let st = FastValidateJsonObjectSlice(trimmedSlice)
+		if st == JSON_FAST_DEPTH {
+			return .Err(ClickHouseError.New(.LimitExceeded, "JSONEachRow object exceeds max depth"))
+		} else if st == JSON_FAST_INVALID {
+			return .Err(ClickHouseError.New(.Parse, "invalid JSONEachRow object"))
+		} else if st == JSON_FAST_FALLBACK {
+			let rowStr = if tr.0 == 0 && tr.1 == bs.Len() {
+				row
+			} else {
+				row.Slice(tr.0, tr.1)
+			}
+			try ValidateJsonObjectFallback(rowStr, .Parse)
+		}
+		raw.AppendSlice(trimmedSlice)
+		raw.Push(b'\n')
+		i += 1
+	}
+	if useGzip {
+		let gz = gzip.GzipCompress(raw)
+		out.Clear()
+		out.Reserve(gz.Len())
+		out.AppendSlice(gz.AsSlice())
+	}
+	.Ok(.())
 }
 
 /// Encodes `rowsJson` as newline-delimited `JSONEachRow`, optionally compressed with gzip.
 /// Rejects rows containing CR, LF, or NUL bytes to prevent NDJSON line-splitting injection.
 pub fun EncodeJsonEachRowBatch(rowsJson: List[String], useGzip: Bool) -> List[U8] ! ClickHouseError {
-	var totalBytes: I64 = 0
-	let trimmedRows = List[String].WithCapacity(rowsJson.Len())
+	let count = rowsJson.Len()
+	var estBytes: I64 = 0
 	var i: I64 = 0
-	for i < rowsJson.Len() {
-		let bs = rowsJson[i].Bytes()
+	for i < count {
+		estBytes += rowsJson[i].Len() + 1
+		i += 1
+	}
+	let raw = List[U8].WithCapacity(estBytes)
+	i = 0
+	for i < count {
+		let row = rowsJson[i]
+		let bs = row.Bytes()
 		let tr = TrimRange(bs, 0, bs.Len())
 		if tr.0 >= tr.1 {
 			return .Err(ClickHouseError.New(.InvalidConfig, "JSONEachRow row must not be empty"))
 		}
-		var j: I64 = 0
-		for j < bs.Len() {
-			let b = bs[j]
-			if b == b'\r' || b == b'\n' || b == 0 as U8 {
-				return .Err(ClickHouseError.New(.InvalidConfig, "JSONEachRow row must not contain CR, LF, or NUL"))
+		if HasNdjsonForbiddenByte(bs) {
+			return .Err(ClickHouseError.New(.InvalidConfig, "JSONEachRow row must not contain CR, LF, or NUL"))
+		}
+		let trimmedSlice = bs[tr.0..tr.1]
+		let st = FastValidateJsonObjectSlice(trimmedSlice)
+		if st == JSON_FAST_DEPTH {
+			return .Err(ClickHouseError.New(.LimitExceeded, "JSONEachRow object exceeds max depth"))
+		} else if st == JSON_FAST_INVALID {
+			return .Err(ClickHouseError.New(.Parse, "invalid JSONEachRow object"))
+		} else if st == JSON_FAST_FALLBACK {
+			let rowStr = if tr.0 == 0 && tr.1 == bs.Len() {
+				row
+			} else {
+				row.Slice(tr.0, tr.1)
 			}
-			j += 1
+			try ValidateJsonObjectFallback(rowStr, .Parse)
 		}
-		let rowStr = rowsJson[i].Slice(tr.0, tr.1)
-		match ValidateJsonObject(rowStr, .Parse) {
-			.Ok(_) => .()
-			.Err(e) => return .Err(e)
-		}
-		trimmedRows.Push(rowStr)
-		totalBytes += rowStr.Len() + 1
-		i += 1
-	}
-	let raw = List[U8].WithCapacity(totalBytes)
-	i = 0
-	for i < trimmedRows.Len() {
-		raw.AppendSlice(trimmedRows[i].Bytes())
+		raw.AppendSlice(trimmedSlice)
 		raw.Push(b'\n')
 		i += 1
 	}
@@ -180,22 +617,25 @@ pub fun EncodeJsonEachRowBatch(rowsJson: List[String], useGzip: Bool) -> List[U8
 
 // --- TSV (TabSeparatedWithNamesAndTypes) parser ---
 
-/// Unescapes a single ClickHouse TabSeparated field value.
-pub fun UnescapeTsvField(raw: Slice[U8]) -> String ! ClickHouseError {
-	var hasBackslash = false
-	var i: I64 = 0
-	for i < raw.Len() {
-		if raw[i] == b'\\' {
-			hasBackslash = true
-			break
+@NoGC
+fun HasBackslashSlice(bs: Slice[U8], start: I64, end: I64) -> Bool {
+	var i = start
+	for i < end {
+		if bs[i] == b'\\' {
+			return true
 		}
 		i += 1
 	}
-	if !hasBackslash {
+	false
+}
+
+/// Unescapes a single ClickHouse TabSeparated field value.
+pub fun UnescapeTsvField(raw: Slice[U8]) -> String ! ClickHouseError {
+	if !HasBackslashSlice(raw, 0, raw.Len()) {
 		return .Ok(String.FromBytes(raw))
 	}
 	let out = List[U8].WithCapacity(raw.Len())
-	i = 0
+	var i: I64 = 0
 	for i < raw.Len() {
 		let b = raw[i]
 		if b == b'\\' {
@@ -205,9 +645,9 @@ pub fun UnescapeTsvField(raw: Slice[U8]) -> String ! ClickHouseError {
 			}
 			let esc = raw[i]
 			if esc == b'b' {
-				out.Push(0x08 as U8)
+				out.Push(0x08u8)
 			} else if esc == b'f' {
-				out.Push(0x0C as U8)
+				out.Push(0x0Cu8)
 			} else if esc == b'r' {
 				out.Push(b'\r')
 			} else if esc == b'n' {
@@ -215,7 +655,7 @@ pub fun UnescapeTsvField(raw: Slice[U8]) -> String ! ClickHouseError {
 			} else if esc == b't' {
 				out.Push(b'\t')
 			} else if esc == b'0' {
-				out.Push(0 as U8)
+				out.Push(0u8)
 			} else if esc == b'\'' {
 				out.Push(b'\'')
 			} else if esc == b'\\' {
@@ -231,24 +671,45 @@ pub fun UnescapeTsvField(raw: Slice[U8]) -> String ! ClickHouseError {
 	.Ok(String.FromBytes(out.AsSlice()))
 }
 
-fun AppendJsonEscaped(sb: StringBuilder, s: String) {
-	sb.AppendByte(b'"')
-	let n = s.Len()
-	var segStart: I64 = 0
+@NoGC
+fun JsonFirstEscapeByte(bytes: Slice[U8]) -> I64 {
+	let n = bytes.Len()
 	var i: I64 = 0
 	for i < n {
-		let b = s.ByteAt(i)
-		if b == b'"' || b == b'\\' || b < 0x20 as U8 {
+		let b = bytes[i]
+		if b == b'"' || b == b'\\' || b < 0x20u8 {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun AppendJsonEscapedSlice(sb: StringBuilder, bytes: Slice[U8]) {
+	let firstEsc = JsonFirstEscapeByte(bytes)
+	if firstEsc < 0 {
+		sb.AppendByte(b'"')
+		sb.AppendSlice(bytes)
+		sb.AppendByte(b'"')
+		return
+	}
+	sb.AppendByte(b'"')
+	let n = bytes.Len()
+	var segStart: I64 = 0
+	var i: I64 = firstEsc
+	for i < n {
+		let b = bytes[i]
+		if b == b'"' || b == b'\\' || b < 0x20u8 {
 			if i > segStart {
-				sb.Append(s.Slice(segStart, i))
+				sb.AppendSlice(bytes[segStart..i])
 			}
 			if b == b'"' {
 				sb.Append(#"\""#)
 			} else if b == b'\\' {
 				sb.Append(#"\\"#)
-			} else if b == 0x08 as U8 {
+			} else if b == 0x08u8 {
 				sb.Append("\\b")
-			} else if b == 0x0C as U8 {
+			} else if b == 0x0Cu8 {
 				sb.Append("\\f")
 			} else if b == b'\n' {
 				sb.Append("\\n")
@@ -259,21 +720,24 @@ fun AppendJsonEscaped(sb: StringBuilder, s: String) {
 			} else {
 				sb.Append("\\u00")
 				sb.AppendByte(JSON_HEX_LOWER[(b >> 4) as I64])
-				sb.AppendByte(JSON_HEX_LOWER[(b & (0x0F as U8)) as I64])
+				sb.AppendByte(JSON_HEX_LOWER[(b & 0x0Fu8) as I64])
 			}
 			segStart = i + 1
 		}
 		i += 1
 	}
 	if n > segStart {
-		sb.Append(s.Slice(segStart, n))
+		sb.AppendSlice(bytes[segStart..n])
 	}
 	sb.AppendByte(b'"')
 }
 
-fun AppendTsvCellJsonFromBody(
+fun AppendJsonEscaped(sb: StringBuilder, s: String) {
+	AppendJsonEscapedSlice(sb, s.Bytes())
+}
+
+fun AppendTsvCellJsonSlice(
 	sb: StringBuilder,
-	body: String,
 	bs: Slice[U8],
 	start: I64,
 	end: I64,
@@ -286,42 +750,33 @@ fun AppendTsvCellJsonFromBody(
 		return .Ok(.())
 	}
 	if isBool {
-		if (cellLen == 4 && bs[start] == b't' && bs[start + 1] == b'r' &&
-				bs[start + 2] == b'u' && bs[start + 3] == b'e') ||
-				(cellLen == 1 && bs[start] == b'1') {
+		if (cellLen == 1 && bs[start] == b'1') ||
+				(cellLen == 4 && bs[start] == b't' && bs[start + 1] == b'r' &&
+				bs[start + 2] == b'u' && bs[start + 3] == b'e') {
 			sb.Append("true")
 			return .Ok(.())
 		}
-		if (cellLen == 5 && bs[start] == b'f' && bs[start + 1] == b'a' &&
-				bs[start + 2] == b'l' && bs[start + 3] == b's' && bs[start + 4] == b'e') ||
-				(cellLen == 1 && bs[start] == b'0') {
+		if (cellLen == 1 && bs[start] == b'0') ||
+				(cellLen == 5 && bs[start] == b'f' && bs[start + 1] == b'a' &&
+				bs[start + 2] == b'l' && bs[start + 3] == b's' && bs[start + 4] == b'e') {
 			sb.Append("false")
 			return .Ok(.())
 		}
 	}
 	let raw = bs[start..end]
 	if isNum && IsValidJsonNumberSlice(raw) {
-		sb.Append(body.Slice(start, end))
+		sb.AppendSlice(raw)
 		return .Ok(.())
 	}
-	var hasBackslash = false
-	var i = start
-	for i < end {
-		if bs[i] == b'\\' {
-			hasBackslash = true
-			break
-		}
-		i += 1
-	}
-	if !hasBackslash {
-		AppendJsonEscaped(sb, body.Slice(start, end))
+	if !HasBackslashSlice(bs, start, end) {
+		AppendJsonEscapedSlice(sb, raw)
 		return .Ok(.())
 	}
 	let decoded = match UnescapeTsvField(raw) {
 		.Ok(s) => s
 		.Err(e) => return .Err(e)
 	}
-	AppendJsonEscaped(sb, decoded)
+	AppendJsonEscapedSlice(sb, decoded.Bytes())
 	.Ok(.())
 }
 
@@ -393,6 +848,7 @@ fun IsChNumericType(baseType: String) -> Bool {
 		baseType.StartsWith("Decimal")
 }
 
+@NoGC
 fun StripTrailingCr(bs: Slice[U8], start: I64, endExclusive: I64) -> I64 {
 	if endExclusive > start && bs[endExclusive - 1] == b'\r' {
 		endExclusive - 1
@@ -420,6 +876,24 @@ fun SplitTsvHeaderLine(bs: Slice[U8], start: I64, endExclusive: I64) -> List[Str
 		i += 1
 	}
 	.Ok(cols)
+}
+
+fun BuildEscapedTsvColumnPrefixes(columns: List[String]) -> List[String] {
+	let colCount = columns.Len()
+	let escapedCols = List[String].WithCapacity(colCount)
+	let ksb = StringBuilder.WithCapacity(64)
+	var ci: I64 = 0
+	for ci < colCount {
+		ksb.Clear()
+		if ci > 0 {
+			ksb.AppendByte(b',')
+		}
+		AppendJsonEscapedSlice(ksb, columns[ci].Bytes())
+		ksb.AppendByte(b':')
+		escapedCols.Push(ksb.Build())
+		ci += 1
+	}
+	escapedCols
 }
 
 /// Parses a bounded ClickHouse `TabSeparatedWithNamesAndTypes` response into `ChResult`.
@@ -452,10 +926,7 @@ pub fun ParseTsvWithNamesAndTypes(body: String, maxBytes: I64) -> ChResult ! Cli
 	if line1End == 0 {
 		return .Err(ClickHouseError.New(.Parse, "TSV response has empty column names line"))
 	}
-	let columns = match SplitTsvHeaderLine(bs, 0, line1End) {
-		.Ok(c) => c
-		.Err(e) => return .Err(e)
-	}
+	let columns = try SplitTsvHeaderLine(bs, 0, line1End)
 
 	let line2Start = nl1 + 1
 	var nl2 = bs.Len()
@@ -471,10 +942,7 @@ pub fun ParseTsvWithNamesAndTypes(body: String, maxBytes: I64) -> ChResult ! Cli
 	if line2End == line2Start {
 		return .Err(ClickHouseError.New(.Parse, "TSV response has empty column types line"))
 	}
-	let types = match SplitTsvHeaderLine(bs, line2Start, line2End) {
-		.Ok(t) => t
-		.Err(e) => return .Err(e)
-	}
+	let types = try SplitTsvHeaderLine(bs, line2Start, line2End)
 	if columns.Len() != types.Len() {
 		return .Err(ClickHouseError.New(.Parse, "TSV column names and types count mismatch"))
 	}
@@ -482,35 +950,47 @@ pub fun ParseTsvWithNamesAndTypes(body: String, maxBytes: I64) -> ChResult ! Cli
 	let colCount = columns.Len()
 	let colIsNum = List[Bool].WithCapacity(colCount)
 	let colIsBool = List[Bool].WithCapacity(colCount)
-	let escapedCols = List[String].WithCapacity(colCount)
 	var ci: I64 = 0
 	for ci < colCount {
 		let bt = UnwrapChType(types[ci])
 		colIsNum.Push(IsChNumericType(bt))
 		colIsBool.Push(bt == "Bool")
-		let ksb = StringBuilder.WithCapacity(columns[ci].Len() + 4)
-		if ci > 0 {
-			ksb.AppendByte(b',')
-		}
-		AppendJsonEscaped(ksb, columns[ci])
-		ksb.AppendByte(b':')
-		escapedCols.Push(ksb.Build())
 		ci += 1
 	}
+	let escapedCols = BuildEscapedTsvColumnPrefixes(columns)
 
-	let rowsJson: List[String] = []
-	var lineStart = if nl2 < bs.Len() { nl2 + 1 } else { bs.Len() }
+	let lineStartInit = if nl2 < bs.Len() { nl2 + 1 } else { bs.Len() }
+	let remBytes = bs.Len() - lineStartInit
+	let estRows = if remBytes > 0 {
+		let e = remBytes / 16 + 1
+		if e > 4096 { 4096 } else { e }
+	} else {
+		0
+	}
+	var colPrefixBytes: I64 = 2
+	ci = 0
+	for ci < colCount {
+		colPrefixBytes += escapedCols[ci].Len()
+		ci += 1
+	}
+	let estJsonBytes = remBytes + estRows * (colPrefixBytes + 4) + 64
+	let allSb = StringBuilder.WithCapacity(if estJsonBytes > 262144 {
+		262144
+	} else {
+		estJsonBytes
+	})
+	let rowEnds = List[I64].WithCapacity(estRows)
+	var lineStart = lineStartInit
 	let n = bs.Len()
 	i = lineStart
 	for i <= n {
 		if i == n || bs[i] == b'\n' {
 			let lineEnd = StripTrailingCr(bs, lineStart, i)
 			if lineEnd > lineStart {
-				if rowsJson.Len() >= DEFAULT_MAX_ROWS {
+				if rowEnds.Len() >= DEFAULT_MAX_ROWS {
 					return .Err(ClickHouseError.New(.LimitExceeded, "TSV row count exceeds limit"))
 				}
-				let sb = StringBuilder.WithCapacity(lineEnd - lineStart + colCount * 8 + 2)
-				sb.AppendByte(b'{')
+				allSb.AppendByte(b'{')
 				var colIdx: I64 = 0
 				var cellStart = lineStart
 				var j = lineStart
@@ -519,11 +999,8 @@ pub fun ParseTsvWithNamesAndTypes(body: String, maxBytes: I64) -> ChResult ! Cli
 						if colIdx >= colCount {
 							return .Err(ClickHouseError.New(.Parse, "TSV row has more columns than header"))
 						}
-						sb.Append(escapedCols[colIdx])
-						match AppendTsvCellJsonFromBody(sb, body, bs, cellStart, j, colIsNum[colIdx], colIsBool[colIdx]) {
-							.Ok(_) => .()
-							.Err(e) => return .Err(e)
-						}
+						allSb.Append(escapedCols[colIdx])
+						try AppendTsvCellJsonSlice(allSb, bs, cellStart, j, colIsNum[colIdx], colIsBool[colIdx])
 						colIdx += 1
 						cellStart = j + 1
 					}
@@ -532,12 +1009,24 @@ pub fun ParseTsvWithNamesAndTypes(body: String, maxBytes: I64) -> ChResult ! Cli
 				if colIdx != colCount {
 					return .Err(ClickHouseError.New(.Parse, "TSV row has fewer columns than header"))
 				}
-				sb.AppendByte(b'}')
-				rowsJson.Push(sb.Build())
+				allSb.AppendByte(b'}')
+				rowEnds.Push(allSb.Len())
 			}
 			lineStart = i + 1
 		}
 		i += 1
+	}
+
+	let allRows = allSb.Build()
+	let rowCount = rowEnds.Len()
+	let rowsJson = List[String].WithCapacity(rowCount)
+	var prevEnd: I64 = 0
+	var ri: I64 = 0
+	for ri < rowCount {
+		let curEnd = rowEnds[ri]
+		rowsJson.Push(allRows.Slice(prevEnd, curEnd))
+		prevEnd = curEnd
+		ri += 1
 	}
 
 	.Ok(ChResult{ columns: columns; types: types; rowsJson: rowsJson })

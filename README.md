@@ -4,6 +4,9 @@ Lightweight pure-Lin ClickHouse HTTP client built on `grove.http` and `gzip` for
 
 ## Features
 
+- **ClickHouse Native TCP Wire Codec**: Pure Sans-IO LEB128 varint, `ClientHello` / `ServerHello`, `ClientQuery`, columnar `Data` blocks (`UInt64`, `Int64`, `Float64`, `String`), `Progress`, `Exception`, `Pong`, and `EndOfStream` with strict pre-allocation caps (`NativeCodecLimits`).
+- **Streaming `StreamRows` Cursor**: Incremental chunk-safe `JSONEachRow` and `TabSeparatedWithNamesAndTypes` line parser with bounded line buffer and callback early termination.
+- **Multi-Endpoint `ClusterClient` & `EndpointPool`**: Thread-safe (`std.sync.RwLock`) round-robin load balancing with unhealthy-node cooldown and automatic failover on transport/timeout/5xx errors.
 - **Parameterized Queries**: Binds typed placeholders using validated `?param_<name>=<url-encoded>` query parameters (`[A-Za-z_][A-Za-z0-9_]{0,63}`) with zero SQL string interpolation.
 - **Bounded Format Parsers**: Strict `JSONEachRow` (`maxDepth = 128`, duplicate key rejection via `std.json`) and `TabSeparatedWithNamesAndTypes` (`ChResult { columns, types, rowsJson }`) parsers enforcing byte, row, and column budgets.
 - **Gzip Batch Inserts**: `InsertJsonEachRow` validates every row as single-line JSON (rejecting embedded `\r`/`\n`/`\0`) and compresses payloads with RFC 1952 `gzip` when `useGzip = true`.

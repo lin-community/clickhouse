@@ -1,0 +1,234 @@
+//! Incremental streaming row cursor (`StreamRows`) for ClickHouse `JSONEachRow`
+//! and `TabSeparatedWithNamesAndTypes` responses without buffering the entire body.
+
+import std.strings
+
+/// Streaming format parsed by `StreamRows`.
+pub enum StreamFormat {
+	JsonEachRow
+	TabSeparatedWithNamesAndTypes
+}
+
+/// Incremental chunk-safe streaming row cursor for `JSONEachRow` and `TabSeparatedWithNamesAndTypes`.
+pub struct StreamRows {
+	format: StreamFormat
+	maxLineBytes: I64
+	maxRows: I64
+	pending: List[U8]
+	columns: List[String]
+	types: List[String]
+	colIsNum: List[Bool]
+	colIsBool: List[Bool]
+	headerLinesSeen: I64
+	rowsDelivered: I64
+	stopped: Bool
+}
+
+def StreamRows {
+	/// Creates a new streaming row cursor enforcing `maxLineBytes` per line and `maxRows` total rows.
+	pub fun New(format: StreamFormat, maxLineBytes: I64, maxRows: I64) -> StreamRows ! ClickHouseError {
+		if maxLineBytes <= 0 || maxRows <= 0 {
+			return .Err(ClickHouseError.New(.InvalidConfig, "StreamRows maxLineBytes and maxRows must be > 0"))
+		}
+		.Ok(StreamRows{
+			format: format
+			maxLineBytes: maxLineBytes
+			maxRows: maxRows
+			pending: List[U8].WithCapacity(256)
+			columns: []
+			types: []
+			colIsNum: []
+			colIsBool: []
+			headerLinesSeen: 0
+			rowsDelivered: 0
+			stopped: false
+		})
+	}
+
+	/// Returns the parsed TSV column names (populated after header line 1 in TSV mode).
+	pub fun Columns(self) -> List[String] {
+		self.columns
+	}
+
+	/// Returns the parsed TSV column types (populated after header line 2 in TSV mode).
+	pub fun Types(self) -> List[String] {
+		self.types
+	}
+
+	/// Returns the number of data rows delivered to callbacks so far.
+	pub fun RowsDelivered(self) -> I64 {
+		self.rowsDelivered
+	}
+
+	/// Returns `true` if a callback requested early stop by returning `false`.
+	pub fun IsStopped(self) -> Bool {
+		self.stopped
+	}
+
+	fun ProcessTsvLine(
+		var self,
+		lineBytes: Slice[U8],
+		onRow: (String) -> Bool ! ClickHouseError,
+	) -> Bool ! ClickHouseError {
+		let cleanEnd = StripTrailingCr(lineBytes, 0, lineBytes.Len())
+		if cleanEnd == 0 {
+			return .Ok(false)
+		}
+		if self.headerLinesSeen == 0 {
+			self.columns = try SplitTsvHeaderLine(lineBytes, 0, cleanEnd)
+			self.headerLinesSeen = 1
+			return .Ok(false)
+		}
+		if self.headerLinesSeen == 1 {
+			self.types = try SplitTsvHeaderLine(lineBytes, 0, cleanEnd)
+			if self.types.Len() != self.columns.Len() {
+				return .Err(ClickHouseError.New(.Parse, "TSV header column/type count mismatch"))
+			}
+			self.colIsNum = List[Bool].WithCapacity(self.types.Len())
+			self.colIsBool = List[Bool].WithCapacity(self.types.Len())
+			for tp in self.types {
+				let unwrapped = UnwrapChType(tp)
+				self.colIsNum.Push(IsChNumericType(unwrapped))
+				self.colIsBool.Push(unwrapped == "Bool")
+			}
+			self.headerLinesSeen = 2
+			return .Ok(false)
+		}
+
+		if self.rowsDelivered >= self.maxRows {
+			return .Err(ClickHouseError.New(.LimitExceeded, "StreamRows exceeded maxRows limit"))
+		}
+
+		let lineStr = String.FromBytes(lineBytes[0..cleanEnd])
+		let bs = lineStr.Bytes()
+		let colCount = self.columns.Len()
+		let sb = StringBuilder.WithCapacity(cleanEnd + colCount * 8 + 16)
+		sb.AppendByte(b'{')
+
+		var colIdx: I64 = 0
+		var cellStart: I64 = 0
+		var i: I64 = 0
+		for i <= bs.Len() {
+			if i == bs.Len() || bs[i] == b'\t' {
+				if colIdx >= colCount {
+					return .Err(ClickHouseError.New(.Parse, "TSV data row has more columns than header"))
+				}
+				if colIdx > 0 {
+					sb.AppendByte(b',')
+				}
+				AppendJsonEscaped(sb, self.columns[colIdx])
+				sb.AppendByte(b':')
+				try AppendTsvCellJsonFromBody(sb, lineStr, bs, cellStart, i, self.colIsNum[colIdx], self.colIsBool[colIdx])
+				colIdx += 1
+				cellStart = i + 1
+			}
+			i += 1
+		}
+		if colIdx != colCount {
+			return .Err(ClickHouseError.New(.Parse, "TSV data row has fewer columns than header"))
+		}
+		sb.AppendByte(b'}')
+		let rowJson = sb.Build()
+		self.rowsDelivered += 1
+		let keepGoing = try onRow(rowJson)
+		if !keepGoing {
+			self.stopped = true
+		}
+		.Ok(true)
+	}
+
+	fun ProcessLine(
+		var self,
+		lineBytes: Slice[U8],
+		onRow: (String) -> Bool ! ClickHouseError,
+	) -> Bool ! ClickHouseError {
+		let cleanEnd = StripTrailingCr(lineBytes, 0, lineBytes.Len())
+		if cleanEnd > self.maxLineBytes {
+			return .Err(ClickHouseError.New(.LimitExceeded, "StreamRows line exceeds maxLineBytes"))
+		}
+		match self.format {
+			.JsonEachRow => {
+				let tr = TrimRange(lineBytes, 0, cleanEnd)
+				if tr.0 >= tr.1 {
+					return .Ok(false)
+				}
+				if self.rowsDelivered >= self.maxRows {
+					return .Err(ClickHouseError.New(.LimitExceeded, "StreamRows exceeded maxRows limit"))
+				}
+				let rowStr = String.FromBytes(lineBytes[tr.0..tr.1])
+				try ValidateJsonObject(rowStr, .Parse)
+				self.rowsDelivered += 1
+				let keepGoing = try onRow(rowStr)
+				if !keepGoing {
+					self.stopped = true
+				}
+				.Ok(true)
+			}
+			.TabSeparatedWithNamesAndTypes => self.ProcessTsvLine(lineBytes[0..cleanEnd], onRow)
+		}
+	}
+
+	/// Feeds an arbitrary chunk of bytes into the streaming cursor, invoking `onRow` for each complete row.
+	pub fun Feed(var self, chunk: String, onRow: (String) -> Bool ! ClickHouseError) -> I64 ! ClickHouseError {
+		if self.stopped || chunk.Len() == 0 {
+			return .Ok(0)
+		}
+		let bs = chunk.Bytes()
+		let n = bs.Len()
+		var delivered: I64 = 0
+		var pos: I64 = 0
+
+		for pos < n && !self.stopped {
+			var nlIdx: I64 = -1
+			var scan = pos
+			for scan < n {
+				if bs[scan] == b'\n' {
+					nlIdx = scan
+					break
+				}
+				scan += 1
+			}
+			if nlIdx < 0 {
+				let rem = n - pos
+				if self.maxLineBytes + 1 - self.pending.Len() < rem {
+					return .Err(ClickHouseError.New(.LimitExceeded, "StreamRows line exceeds maxLineBytes"))
+				}
+				self.pending.AppendSlice(bs[pos..n])
+				pos = n
+			} else {
+				let segLen = nlIdx - pos
+				if self.pending.Len() > 0 {
+					if self.maxLineBytes + 1 - self.pending.Len() < segLen {
+						return .Err(ClickHouseError.New(.LimitExceeded, "StreamRows line exceeds maxLineBytes"))
+					}
+					if segLen > 0 {
+						self.pending.AppendSlice(bs[pos..nlIdx])
+					}
+					let emitted = try self.ProcessLine(self.pending.AsSlice(), onRow)
+					self.pending.Clear()
+					if emitted {
+						delivered += 1
+					}
+				} else {
+					let emitted = try self.ProcessLine(bs[pos..nlIdx], onRow)
+					if emitted {
+						delivered += 1
+					}
+				}
+				pos = nlIdx + 1
+			}
+		}
+		.Ok(delivered)
+	}
+
+	/// Flushes any trailing unterminated row at EOF.
+	pub fun Finish(var self, onRow: (String) -> Bool ! ClickHouseError) -> I64 ! ClickHouseError {
+		if self.stopped || self.pending.Len() == 0 {
+			self.pending.Clear()
+			return .Ok(0)
+		}
+		let emitted = try self.ProcessLine(self.pending.AsSlice(), onRow)
+		self.pending.Clear()
+		.Ok(if emitted { 1 } else { 0 })
+	}
+}

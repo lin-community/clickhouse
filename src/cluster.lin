@@ -1,0 +1,191 @@
+//! Thread-safe multi-endpoint round-robin & unhealthy-node cooldown pool (`EndpointPool`).
+
+import std.sync
+
+/// Default cooldown window (10 seconds) for an endpoint marked unhealthy after a failover error.
+pub const DEFAULT_FAILOVER_COOLDOWN_MS: I64 = 10000
+
+struct EndpointNodeState {
+	url: String
+	healthy: Bool
+	consecutiveFailures: I64
+	cooldownUntilMs: I64
+	lastError: String
+}
+
+struct EndpointPoolInner {
+	nodes: List[EndpointNodeState]
+	cursor: I64
+}
+
+/// Thread-safe multi-endpoint round-robin selector with unhealthy-node cooldown tracking.
+pub struct EndpointPool {
+	cooldownMs: I64
+	inner: sync.RwLock[EndpointPoolInner]
+}
+
+def EndpointPool {
+	/// Builds an `EndpointPool` after validating every endpoint URL with `baseCfg`.
+	pub fun New(endpoints: List[String], baseCfg: ClickHouseConfig, cooldownMs: I64) -> EndpointPool ! ClickHouseError {
+		if endpoints.Len() == 0 {
+			return .Err(ClickHouseError.New(.InvalidConfig, "cluster requires at least one endpoint"))
+		}
+		if cooldownMs < 0 {
+			return .Err(ClickHouseError.New(.InvalidConfig, "cluster cooldownMs cannot be negative"))
+		}
+		let nodes = List[EndpointNodeState].WithCapacity(endpoints.Len())
+		for ep in endpoints {
+			var testCfg = baseCfg
+			testCfg.baseUrl = ep
+			try ValidateConfig(testCfg)
+			let normalized = NormalizeBaseUrl(ep)
+			var dup = false
+			for existing in nodes {
+				if existing.url == normalized {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				nodes.Push(EndpointNodeState{
+					url: normalized
+					healthy: true
+					consecutiveFailures: 0
+					cooldownUntilMs: 0
+					lastError: ""
+				})
+			}
+		}
+		.Ok(EndpointPool{
+			cooldownMs: cooldownMs
+			inner: sync.RwLock[EndpointPoolInner].New(EndpointPoolInner{ nodes: nodes; cursor: 0 })
+		})
+	}
+
+	/// Returns all normalized endpoint URLs in the pool.
+	pub fun Endpoints(self) -> List[String] {
+		var guard = self.inner.Read()
+		let nodes = guard.Get().nodes
+		let out = List[String].WithCapacity(nodes.Len())
+		for n in nodes {
+			out.Push(n.url)
+		}
+		guard.Unlock()
+		out
+	}
+
+	/// Returns the number of endpoints currently healthy (or past their cooldown window) at `nowMs`.
+	pub fun HealthyCountAt(self, nowMs: I64) -> I64 {
+		var guard = self.inner.Read()
+		let nodes = guard.Get().nodes
+		var count: I64 = 0
+		for n in nodes {
+			if n.healthy || nowMs >= n.cooldownUntilMs {
+				count += 1
+			}
+		}
+		guard.Unlock()
+		count
+	}
+
+	/// Selects the next healthy endpoint in round-robin order at `nowMs`.
+	/// Endpoints whose cooldown has expired are automatically re-admitted; if every endpoint is
+	/// in cooldown, selects the one with the earliest `cooldownUntilMs` so traffic can recover.
+	pub fun SelectNextAt(self, nowMs: I64) -> String ! ClickHouseError {
+		var guard = self.inner.Write()
+		let st = guard.Get()
+		let total = st.nodes.Len()
+		if total == 0 {
+			guard.Unlock()
+			return .Err(ClickHouseError.New(.InvalidConfig, "cluster has no endpoints"))
+		}
+
+		var checked: I64 = 0
+		var chosenIdx: I64 = -1
+		for checked < total {
+			let idx = (st.cursor + checked) % total
+			var node = st.nodes[idx]
+			if !node.healthy && nowMs >= node.cooldownUntilMs {
+				node.healthy = true
+				st.nodes[idx] = node
+			}
+			if node.healthy {
+				chosenIdx = idx
+				st.cursor = (idx + 1) % total
+				break
+			}
+			checked += 1
+		}
+
+		if chosenIdx < 0 {
+			// All nodes in cooldown: pick the node recovering soonest.
+			var bestIdx: I64 = 0
+			var bestUntil = st.nodes[0].cooldownUntilMs
+			var i: I64 = 1
+			for i < total {
+				if st.nodes[i].cooldownUntilMs < bestUntil {
+					bestUntil = st.nodes[i].cooldownUntilMs
+					bestIdx = i
+				}
+				i += 1
+			}
+			chosenIdx = bestIdx
+			st.cursor = (bestIdx + 1) % total
+		}
+
+		let url = st.nodes[chosenIdx].url
+		guard.Unlock()
+		.Ok(url)
+	}
+
+	/// Marks `endpoint` unhealthy until `nowMs + self.cooldownMs`.
+	pub fun MarkFailureAt(self, endpoint: String, nowMs: I64, errMsg: String) {
+		let target = NormalizeBaseUrl(endpoint)
+		var guard = self.inner.Write()
+		let st = guard.Get()
+		var i: I64 = 0
+		for i < st.nodes.Len() {
+			if st.nodes[i].url == target {
+				var node = st.nodes[i]
+				node.healthy = false
+				node.consecutiveFailures += 1
+				node.cooldownUntilMs = nowMs + self.cooldownMs
+				node.lastError = errMsg
+				st.nodes[i] = node
+				break
+			}
+			i += 1
+		}
+		guard.Unlock()
+	}
+
+	/// Marks `endpoint` healthy and clears its failure counters.
+	pub fun MarkSuccess(self, endpoint: String) {
+		let target = NormalizeBaseUrl(endpoint)
+		var guard = self.inner.Write()
+		let st = guard.Get()
+		var i: I64 = 0
+		for i < st.nodes.Len() {
+			if st.nodes[i].url == target {
+				var node = st.nodes[i]
+				node.healthy = true
+				node.consecutiveFailures = 0
+				node.cooldownUntilMs = 0
+				node.lastError = ""
+				st.nodes[i] = node
+				break
+			}
+			i += 1
+		}
+		guard.Unlock()
+	}
+}
+
+/// Returns `true` when `err` indicates a node-level failure eligible for failover to another cluster node.
+pub fun IsClusterFailoverError(err: ClickHouseError) -> Bool {
+	match err.kind {
+		.Io | .Timeout => true
+		.Http => err.status >= 500 || err.status == 429
+		_ => false
+	}
+}

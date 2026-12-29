@@ -1,0 +1,383 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.sync
+import std.testing
+
+@Test
+fun TestNativeProtocolHelloQueryBlockProgressExceptionAndLimits(t: ^testing.Test) {
+	let limits = NativeCodecLimits.Default()
+
+	// 1. ClientHello round-trip.
+	let chBytes = EncodeClientHello(ClientHello{
+		clientName: "lin-ch-test"
+		versionMajor: 24u64
+		versionMinor: 8u64
+		tcpProtocolVersion: DEFAULT_NATIVE_PROTOCOL_REVISION
+		defaultDatabase: "analytics"
+		username: "writer"
+		password: "pw"
+	})
+	let chTag = match DecodeUvarint(chBytes.AsSlice(), 0) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("DecodeUvarint ClientHello failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(chTag.0, NATIVE_CLIENT_HELLO)
+	let chDec = match DecodeClientHelloBody(chBytes.AsSlice(), chTag.1, limits) {
+		.Ok(p) => p.0
+		.Err(e) => {
+			t.Fail("DecodeClientHelloBody failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(chDec.clientName, "lin-ch-test")
+	t.Equal(chDec.defaultDatabase, "analytics")
+	t.Equal(chDec.username, "writer")
+
+	// 2. ClientQuery round-trip.
+	let qBytes = EncodeClientQuery(ClientQuery{
+		queryId: "q-42"
+		query: "SELECT id, name FROM events LIMIT 10"
+		initialUser: "reader"
+	})
+	let qTag = match DecodeUvarint(qBytes.AsSlice(), 0) {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+	t.Equal(qTag.0, NATIVE_CLIENT_QUERY)
+	let qDec = match DecodeClientQueryBody(qBytes.AsSlice(), qTag.1, limits) {
+		.Ok(p) => p.0
+		.Err(e) => {
+			t.Fail("DecodeClientQueryBody failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(qDec.queryId, "q-42")
+	t.Equal(qDec.query, "SELECT id, name FROM events LIMIT 10")
+
+	// 3. Multi-packet Server stream: ServerHello + Data block (UInt64, Int64, Float64, String) + Progress + Exception + EndOfStream.
+	let stream: List[U8] = []
+	stream.AppendAll(EncodeServerHello(ServerHello{
+		serverName: "ClickHouse"
+		versionMajor: 24u64
+		versionMinor: 3u64
+		tcpProtocolVersion: DEFAULT_NATIVE_PROTOCOL_REVISION
+		timezone: "UTC"
+		displayName: "ch-node-1"
+		versionPatch: 2u64
+	}))
+	let block = NativeBlock{
+		isOverflow: false
+		bucketNum: -1 as I32
+		columns: [
+			NamedNativeColumn{ name: "uid"; data: .UInt64([1u64, 999999999999u64]) },
+			NamedNativeColumn{ name: "delta"; data: .Int64([-42, 123456]) },
+			NamedNativeColumn{ name: "score"; data: .Float64([98.5, -0.25]) },
+			NamedNativeColumn{ name: "label"; data: .Str(["alpha", "beta"]) },
+		]
+	}
+	let blockBytes = match EncodeNativeBlockPacket(NATIVE_SERVER_DATA, block) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("EncodeNativeBlockPacket failed: " + e.ToString())
+			return
+		}
+	}
+	stream.AppendAll(blockBytes)
+	stream.AppendAll(EncodeServerProgress(ServerProgress{ rows: 2u64; bytes: 128u64; totalRows: 2u64 }))
+	stream.AppendAll(EncodeServerException(ServerException{
+		code: 60 as I32
+		name: "DB::Exception"
+		message: "Table does not exist"
+	}))
+	stream.AppendAll(EncodeServerEndOfStream())
+
+	let sl = stream.AsSlice()
+	var pos: I64 = 0
+	// Packet 1: Hello
+	let p1 = match DecodeServerPacket(sl, pos, limits) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("DecodeServerPacket Hello failed: " + e.ToString())
+			return
+		}
+	}
+	pos = p1.1
+	match p1.0 {
+		.Hello(sh) => {
+			t.Equal(sh.serverName, "ClickHouse")
+			t.Equal(sh.displayName, "ch-node-1")
+			t.Equal(sh.versionPatch, 2u64)
+		}
+		_ => t.Fail("expected ServerHello")
+	}
+
+	// Packet 2: Data block
+	let p2 = match DecodeServerPacket(sl, pos, limits) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("DecodeServerPacket Data failed: " + e.ToString())
+			return
+		}
+	}
+	pos = p2.1
+	match p2.0 {
+		.Data(blk) => {
+			t.Equal(blk.columns.Len(), 4)
+			match blk.columns[0].data {
+				.UInt64(xs) => t.Equal(xs[1], 999999999999u64)
+				_ => t.Fail("expected UInt64 col")
+			}
+			match blk.columns[1].data {
+				.Int64(xs) => t.Equal(xs[0], -42)
+				_ => t.Fail("expected Int64 col")
+			}
+			match blk.columns[2].data {
+				.Float64(xs) => t.Equal(xs[0].ToBits(), 98.5.ToBits())
+				_ => t.Fail("expected Float64 col")
+			}
+			match blk.columns[3].data {
+				.Str(xs) => t.Equal(xs[1], "beta")
+				_ => t.Fail("expected String col")
+			}
+		}
+		_ => t.Fail("expected ServerData")
+	}
+
+	// Packet 3: Progress
+	let p3 = match DecodeServerPacket(sl, pos, limits) {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+	pos = p3.1
+	match p3.0 {
+		.Progress(pr) => {
+			t.Equal(pr.rows, 2u64)
+			t.Equal(pr.bytes, 128u64)
+		}
+		_ => t.Fail("expected Progress")
+	}
+
+	// Packet 4: Exception
+	let p4 = match DecodeServerPacket(sl, pos, limits) {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+	pos = p4.1
+	match p4.0 {
+		.Exception(ex) => {
+			t.Equal(ex.code, 60 as I32)
+			t.Equal(ex.message, "Table does not exist")
+		}
+		_ => t.Fail("expected Exception")
+	}
+
+	// Packet 5: EndOfStream
+	let p5 = match DecodeServerPacket(sl, pos, limits) {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+	match p5.0 {
+		.EndOfStream => {}
+		_ => t.Fail("expected EndOfStream")
+	}
+
+	// 4. Pre-allocation cap enforcement: fake 10M rows in Data block must be rejected with LimitExceeded.
+	var tightLimits = NativeCodecLimits.Default()
+	tightLimits.maxRows = 1
+	match DecodeServerPacket(blockBytes.AsSlice(), 0, tightLimits) {
+		.Ok(_) => t.Fail("expected LimitExceeded for block exceeding maxRows")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+	// Truncated varint must return Parse error cleanly.
+	let truncVarint: List[U8] = [0x80u8, 0x80u8]
+	match DecodeUvarint(truncVarint.AsSlice(), 0) {
+		.Ok(_) => t.Fail("expected Parse error on truncated LEB128")
+		.Err(e) => t.Assert(e.kind == .Parse)
+	}
+}
+
+@Test
+fun TestStreamRowsJsonEachRowAndTsvIncrementalChunks(t: ^testing.Test) {
+	// 1. JSONEachRow split across arbitrary chunk boundaries + early stop.
+	var js = match StreamRows.New(.JsonEachRow, 4096, 100) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("StreamRows.New JSONEachRow failed: " + e.ToString())
+			return
+		}
+	}
+	let collected: List[String] = []
+	let onJson: (String) -> Bool ! ClickHouseError = (row) => {
+		collected.Push(row)
+		.Ok(true)
+	}
+	let payload = "{\"id\":1,\"ok\":true}\r\n\n{\"id\":2,\"ok\":false}\n{\"id\":3,\"ok\":true}"
+	_ = match js.Feed(payload.Slice(0, 12), onJson) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("Feed 1 failed: " + e.ToString())
+			return
+		}
+	}
+	_ = match js.Feed(payload.Slice(12, 35), onJson) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("Feed 2 failed: " + e.ToString())
+			return
+		}
+	}
+	_ = match js.Feed(payload.Slice(35, payload.Len()), onJson) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("Feed 3 failed: " + e.ToString())
+			return
+		}
+	}
+	_ = match js.Finish(onJson) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("Finish failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(js.RowsDelivered(), 3)
+	t.Equal(collected.Len(), 3)
+	t.Equal(collected[2], #"{"id":3,"ok":true}"#)
+
+	// 2. TabSeparatedWithNamesAndTypes split across arbitrary chunks.
+	var ts = match StreamRows.New(.TabSeparatedWithNamesAndTypes, 4096, 100) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("StreamRows.New TSV failed: " + e.ToString())
+			return
+		}
+	}
+	let tsvRows: List[String] = []
+	let onTsv: (String) -> Bool ! ClickHouseError = (row) => {
+		tsvRows.Push(row)
+		.Ok(true)
+	}
+	let tsvData = """
+		id	name	active
+		UInt64	String	Bool
+		10	Alice	true
+		20	Bob	false
+
+		"""
+	_ = match ts.Feed(tsvData.Slice(0, 20), onTsv) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("TSV Feed 1 failed: " + e.ToString())
+			return
+		}
+	}
+	_ = match ts.Feed(tsvData.Slice(20, tsvData.Len()), onTsv) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("TSV Feed 2 failed: " + e.ToString())
+			return
+		}
+	}
+	_ = match ts.Finish(onTsv) {
+		.Ok(n) => n
+		.Err(_) => return
+	}
+	t.Equal(ts.Columns().Len(), 3)
+	t.Equal(ts.Types().Len(), 3)
+	t.Equal(tsvRows.Len(), 2)
+	t.Equal(tsvRows[0], #"{"id":10,"name":"Alice","active":true}"#)
+	t.Equal(tsvRows[1], #"{"id":20,"name":"Bob","active":false}"#)
+
+	// 3. Oversize partial line rejected with LimitExceeded before unbounded buffering.
+	var tight = match StreamRows.New(.JsonEachRow, 10, 100) {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	match tight.Feed(#"{"key":"value_exceeds_10_bytes"}"#, onJson) {
+		.Ok(_) => t.Fail("expected LimitExceeded for oversize chunk")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+}
+
+@Test
+fun TestClusterEndpointPoolRoundRobinFailoverCooldownAndConcurrency(t: ^testing.Test) {
+	let baseCfg = ClickHouseConfig{ baseUrl: "http://127.0.0.1:8123" }
+	let pool = match EndpointPool.New(["http://ch-1.local:8123", "http://ch-2.local:8123", "http://ch-3.local:8123"], baseCfg, 5000) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("EndpointPool.New failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(pool.HealthyCountAt(1000), 3)
+
+	// Round-robin across all 3 healthy nodes.
+	t.Equal(
+		match pool.SelectNextAt(1000) {
+			.Ok(u) => u
+			.Err(_) => ""
+		},
+		"http://ch-1.local:8123",
+	)
+	t.Equal(
+		match pool.SelectNextAt(1000) {
+			.Ok(u) => u
+			.Err(_) => ""
+		},
+		"http://ch-2.local:8123",
+	)
+	t.Equal(
+		match pool.SelectNextAt(1000) {
+			.Ok(u) => u
+			.Err(_) => ""
+		},
+		"http://ch-3.local:8123",
+	)
+
+	// Mark ch-2 unhealthy at t=1000 (cooldown until 6000); subsequent selections skip ch-2!
+	pool.MarkFailureAt("http://ch-2.local:8123", 1000, "connection refused")
+	t.Equal(pool.HealthyCountAt(2000), 2)
+	let s1 = match pool.SelectNextAt(2000) {
+		.Ok(u) => u
+		.Err(_) => ""
+	}
+	let s2 = match pool.SelectNextAt(2000) {
+		.Ok(u) => u
+		.Err(_) => ""
+	}
+	t.Assert(s1 != "http://ch-2.local:8123")
+	t.Assert(s2 != "http://ch-2.local:8123")
+
+	// After cooldown expires (t=6500), ch-2 is automatically re-admitted.
+	t.Equal(pool.HealthyCountAt(6500), 3)
+
+	// Concurrent round-robin selection + mark calls under --race.
+	let wg = sync.WaitGroup.New()
+	wg.Add(4)
+	let tasks: List[Task[Bool]] = []
+	var g: I64 = 0
+	for g < 4 {
+		tasks.Push(spawn {
+			defer {
+				wg.Done()
+			}
+			var i: I64 = 0
+			for i < 30 {
+				match pool.SelectNextAt(7000 + i) {
+					.Ok(ep) => pool.MarkSuccess(ep)
+					.Err(_) => return false
+				}
+				i += 1
+			}
+			true
+		})
+		g += 1
+	}
+	wg.Wait()
+	for task in tasks {
+		t.Assert(task.Join())
+	}
+}

@@ -1,0 +1,93 @@
+//! Multi-endpoint ClickHouse `ClusterClient` with round-robin balancing, unhealthy-node cooldown,
+//! and automatic failover on transport/timeout/5xx errors.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.time
+
+/// Multi-endpoint ClickHouse HTTP cluster client supporting round-robin dispatch and automatic failover.
+pub struct ClusterClient {
+	pool: EndpointPool
+	clients: Map[String, ClickHouseClient]
+}
+
+def ClusterClient {
+	/// Creates a `ClusterClient` over `endpoints` using `baseCfg` and unhealthy-node `cooldownMs`.
+	pub fun New(
+		endpoints: List[String],
+		baseCfg: ClickHouseConfig,
+		cooldownMs: I64,
+	) -> ClusterClient ! ClickHouseError {
+		let pool = try EndpointPool.New(endpoints, baseCfg, cooldownMs)
+		let normalized = pool.Endpoints()
+		let clients: Map[String, ClickHouseClient] = Map[String, ClickHouseClient].WithCapacity(normalized.Len())
+		for ep in normalized {
+			var cfg = baseCfg
+			cfg.baseUrl = ep
+			let cli = try ClickHouseClient.New(cfg)
+			clients.Set(ep, cli)
+		}
+		.Ok(ClusterClient{ pool: pool; clients: clients })
+	}
+
+	/// Returns the number of currently healthy endpoints in the cluster.
+	pub fun HealthyCount(self) -> I64 {
+		self.pool.HealthyCountAt(time.SystemTime.Now().UnixMillis())
+	}
+
+	/// Closes idle keep-alive connections across all endpoint clients.
+	pub fun Close(self) {
+		for _, cli in self.clients {
+			cli.Close()
+		}
+	}
+
+	fun RunWithFailover[T](self, action: (ClickHouseClient) -> T ! ClickHouseError) -> T ! ClickHouseError {
+		let maxAttempts = self.clients.Len()
+		var attempt: I64 = 0
+		var lastErr = ClickHouseError.New(.Io, "cluster: no endpoints attempted")
+		for attempt < maxAttempts {
+			let nowMs = time.SystemTime.Now().UnixMillis()
+			let ep = try self.pool.SelectNextAt(nowMs)
+			let cli = match self.clients.Get(ep) {
+				.Some(c) => c
+				.None => return .Err(ClickHouseError.New(.InvalidConfig, "cluster: missing client for " + ep))
+			}
+			match action(cli) {
+				.Ok(val) => {
+					self.pool.MarkSuccess(ep)
+					return .Ok(val)
+				}
+				.Err(err) => {
+					lastErr = err
+					if !IsClusterFailoverError(err) {
+						return .Err(err)
+					}
+					self.pool.MarkFailureAt(ep, time.SystemTime.Now().UnixMillis(), err.ToString())
+				}
+			}
+			attempt += 1
+		}
+		.Err(lastErr)
+	}
+
+	/// Pings a healthy cluster node with automatic failover.
+	pub fun Ping(self) -> Unit ! ClickHouseError {
+		self.RunWithFailover[Unit](c => c.Ping())
+	}
+
+	/// Executes `QueryJsonEachRow` across healthy nodes with round-robin and automatic failover.
+	pub fun QueryJsonEachRow(self, sql: String, params: Map[String, String]) -> List[String] ! ClickHouseError {
+		self.RunWithFailover[List[String]](c => c.QueryJsonEachRow(sql, params))
+	}
+
+	/// Executes `QueryTsv` across healthy nodes with round-robin and automatic failover.
+	pub fun QueryTsv(self, sql: String, params: Map[String, String]) -> ChResult ! ClickHouseError {
+		self.RunWithFailover[ChResult](c => c.QueryTsv(sql, params))
+	}
+
+	/// Executes `InsertJsonEachRow` across healthy nodes with automatic failover on transport/5xx errors.
+	pub fun InsertJsonEachRow(self, table: String, rowsJson: List[String]) -> Unit ! ClickHouseError {
+		self.RunWithFailover[Unit](c => c.InsertJsonEachRow(table, rowsJson))
+	}
+}

@@ -1,6 +1,8 @@
 # clickhouse
 
-Lightweight pure-Lin ClickHouse HTTP client built on `grove.http` and `gzip` for the [Lin](https://github.com/linlang-dev/lin) programming language.
+English | [简体中文](README.zh-CN.md)
+
+Lightweight pure-Lin ClickHouse HTTP & Native TCP protocol client built on `grove.http` and `gzip` for the [Lin](https://github.com/linlang-dev/lin) programming language (`>=0.22.0`).
 
 ## Features
 
@@ -17,7 +19,7 @@ Lightweight pure-Lin ClickHouse HTTP client built on `grove.http` and `gzip` for
 
 ```toml
 [dependencies]
-"lin-community/clickhouse" = ">=0.1.0"
+"lin-community/clickhouse" = "0.1.3"
 ```
 
 Requires Lin `>=0.22.0`. Dependencies: `lin-community/grove >= 0.7.0` (`features = ["http"]`), `lin-community/gzip >= 0.3.0`.
@@ -71,6 +73,9 @@ pub fun Main() -> I64 {
 - Errors: `ClickHouseErrorKind` (`InvalidConfig`, `Http`, `Query`, `Parse`, `LimitExceeded`, `Timeout`, `Io`), `ClickHouseError` (`kind`, `code`, `status`, `message`, `KindName()`, `ToString()`)
 - Types: `ClickHouseConfig`, `ChResult`
 - Client (`HAS_NET`): `ClickHouseClient.New(cfg)`, `Ping(self)`, `QueryJsonEachRow(self, sql, params)`, `QueryTsv(self, sql, params)`, `InsertJsonEachRow(self, table, rowsJson)`, `Close(self)`
+- Cluster failover: `DEFAULT_FAILOVER_COOLDOWN_MS`, `EndpointPool` (`New`, `Endpoints`, `HealthyCountAt`, `SelectNextAt`, `MarkFailureAt`, `MarkSuccess`), `IsClusterFailoverError`, `ClusterClient` (`New`, `HealthyCount`, `Ping`, `QueryJsonEachRow`, `QueryTsv`, `InsertJsonEachRow`, `Close`)
+- Streaming cursor (Sans-IO): `StreamFormat` (`JsonEachRow`, `TabSeparatedWithNamesAndTypes`), `StreamRows` (`New`, `Columns`, `Types`, `RowsDelivered`, `IsStopped`, `Feed`, `Finish`)
+- Native TCP wire codec (Sans-IO): `NativeCodecLimits`, `EncodeUvarint`, `DecodeUvarint`, `WriteChString`, `ReadChString`, `ClientHello`, `ServerHello`, `EncodeClientHello`, `DecodeClientHelloBody`, `EncodeServerHello`, `DecodeServerHelloBody`, `ClientQuery`, `EncodeClientQuery`, `DecodeClientQueryBody`, `NativeColumn`, `NamedNativeColumn`, `NativeBlock`, `EncodeNativeBlockPacket`, `DecodeNativeBlockBody`, `ServerProgress`, `ServerException`, `ServerPacket`, `EncodeServerProgress`, `EncodeServerException`, `EncodeServerEndOfStream`, `DecodeServerPacket`
 - Helpers (Sans-IO): `ValidateBaseUrl`, `ValidateConfig`, `ValidateTableName`, `ValidateParamName`, `ValidateHeaderSafe`, `NormalizeBaseUrl`, `UrlEncodeComponent`, `BuildQueryUrl`, `BuildInsertUrl`, `BuildPingUrl`, `EnsureFormat`, `ParseClickHouseError`, `ParseJsonEachRow`, `ParseTsvWithNamesAndTypes`, `EncodeJsonEachRowBatch`
 
 ## Performance Baselines
@@ -98,9 +103,9 @@ Verified on `lin 0.20.2`: `7 passed` (`7.67s`) and `--race -v` `7 passed` (`7.98
 
 ## Known Limitations
 
-- Supports only the ClickHouse HTTP interface; ClickHouse Native TCP binary protocol and streaming cursors are not included.
-- `QueryJsonEachRow` and `QueryTsv` buffer bounded responses up to `maxResponseBytes` in memory.
-- In `src/client.lin`, `grove.http` is imported with alias `gh` to avoid the `Lin 0.20.2` module short-name collision with transitive `std.http`.
+- Native TCP support provides pure Sans-IO wire codecs (`src/native_protocol.lin`); the managed socket transport uses the HTTP interface (`ClickHouseClient` / `ClusterClient`).
+- `QueryJsonEachRow` and `QueryTsv` buffer bounded responses up to `maxResponseBytes` in memory; use `StreamRows` for incremental chunk-by-chunk line processing.
+- In `src/client.lin`, `grove.http` is imported with alias `gh` to avoid module short-name collision with transitive `std.http`.
 
 ## License
 

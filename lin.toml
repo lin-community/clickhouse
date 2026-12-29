@@ -1,6 +1,6 @@
 [package]
 name = "clickhouse"
-version = "0.1.3"
+version = "0.1.4"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin ClickHouse HTTP & Native TCP protocol client with columnar Data blocks, streaming JSONEachRow/TSV StreamRows cursor, gzip batch inserts, and multi-endpoint ClusterClient failover."

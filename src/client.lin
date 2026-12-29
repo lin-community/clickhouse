@@ -3,17 +3,17 @@
 @file:When(BuildTarget.HAS_NET)
 
 import grove.err
-import grove.http as gh // WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-058
+import grove.http
 import std.strings
 
-const CLIENT_USER_AGENT: String = "lin-clickhouse/0.1.0"
+const CLIENT_USER_AGENT: String = "lin-clickhouse/0.1.4"
 
 /// Lightweight ClickHouse HTTP client supporting parameterized queries,
 /// bounded `JSONEachRow` / `TabSeparatedWithNamesAndTypes` parsing,
 /// gzip batch inserts, session headers, and `readonly=1` mode.
 pub struct ClickHouseClient {
 	cfg: ClickHouseConfig
-	httpClient: gh.Client
+	httpClient: http.Client
 }
 
 fun MapGroveError(e: err.GroveError) -> ClickHouseError {
@@ -31,7 +31,7 @@ fun MapGroveError(e: err.GroveError) -> ClickHouseError {
 	}
 }
 
-fun ApplySessionHeaders(builder: gh.RequestBuilder, cfg: ClickHouseConfig) -> gh.RequestBuilder {
+fun ApplySessionHeaders(builder: http.RequestBuilder, cfg: ClickHouseConfig) -> http.RequestBuilder {
 	var b = builder
 	if cfg.database.Len() > 0 {
 		b = b.Header("X-ClickHouse-Database", cfg.database)
@@ -60,7 +60,7 @@ def ClickHouseClient {
 		}
 		var normalized = cfg
 		normalized.baseUrl = NormalizeBaseUrl(cfg.baseUrl)
-		let opts = gh.ClientOptions{
+		let opts = http.ClientOptions{
 			baseUrl: normalized.baseUrl
 			userAgent: CLIENT_USER_AGENT
 			connectTimeoutMs: normalized.timeoutMs
@@ -70,7 +70,7 @@ def ClickHouseClient {
 			followRedirects: false
 			maxRetries: 0
 		}
-		let hc = match gh.Client.New(opts) {
+		let hc = match http.Client.New(opts) {
 			.Ok(c) => c
 			.Err(e) => return .Err(MapGroveError(e))
 		}

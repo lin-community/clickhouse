@@ -179,6 +179,13 @@ fun TestConcurrentFourCoroutinesRace(t: ^testing.Test) {
 			s.SetWriteTimeout(time.Duration.FromMillis(2000))
 			match T_ReadHttpRequest(var s) {
 				.Ok(req) => {
+					let ua = T_GetHeader(req.0, "User-Agent") ?? ""
+					if ua != "lin-clickhouse/0.1.4" {
+						_ = T_SendHttpResponse(var s, 400, "Bad Request", "", "bad user-agent".Bytes())
+						s.Close()
+						i += 1
+						continue
+					}
 					let line = req.0.Split("\r\n")[0]
 					if line.StartsWith("GET /ping ") {
 						let payload = "Ok.\n"

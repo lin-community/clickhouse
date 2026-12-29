@@ -1,7 +1,7 @@
 [package]
 name = "clickhouse"
 version = "0.1.3"
-lin = ">=0.22.0"
+lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin ClickHouse HTTP & Native TCP protocol client with columnar Data blocks, streaming JSONEachRow/TSV StreamRows cursor, gzip batch inserts, and multi-endpoint ClusterClient failover."
 description_zh = "纯 Lin 实现的 ClickHouse HTTP 与 Native TCP 协议客户端，支持列式 Data 块编解码、流式 JSONEachRow/TSV 游标、gzip 批量写入与多节点 ClusterClient 故障转移。"

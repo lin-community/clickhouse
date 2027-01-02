@@ -20,10 +20,10 @@
 
 ```toml
 [dependencies]
-"lin-community/clickhouse" = "0.1.5"
+"lin-community/clickhouse" = "0.1.7"
 ```
 
-需要 Lin `>=0.22.0-rc.1`。依赖：`lin-community/grove >= 0.7.0`（`features = ["http"]`）、`lin-community/gzip >= 0.3.0`。
+需要 Lin `>=0.22.0`。依赖：`lin-community/grove >= 0.7.0`（`features = ["http"]`）、`lin-community/gzip >= 0.3.0`。
 
 ## 快速上手
 
@@ -79,39 +79,39 @@ pub fun Main() -> I64 {
 - Native TCP 编解码（Sans-IO）：`NativeCodecLimits`、`EncodeUvarint`、`DecodeUvarint`、`WriteChString`、`ReadChString`、`ClientHello`、`ServerHello`、`EncodeClientHello`、`DecodeClientHelloBody`、`EncodeServerHello`、`DecodeServerHelloBody`、`ClientQuery`、`EncodeClientQuery`、`DecodeClientQueryBody`、`NativeColumn`、`NamedNativeColumn`、`NativeBlock`、`EncodeNativeBlockPacket`、`EncodeNativeBlockPacketInto`、`DecodeNativeBlockBody`、`ServerProgress`、`ServerException`、`ServerPacket`、`EncodeServerProgress`、`EncodeServerException`、`EncodeServerEndOfStream`、`DecodeServerPacket`
 - 纯函数助手（Sans-IO）：`ValidateBaseUrl`、`ValidateConfig`、`ValidateTableName`、`ValidateParamName`、`ValidateHeaderSafe`、`NormalizeBaseUrl`、`UrlEncodeComponent`、`BuildQueryUrl`、`BuildQueryUrlToBuilder`、`BuildInsertUrl`、`BuildPingUrl`、`EnsureFormat`、`ParseClickHouseError`、`ParseJsonEachRow`、`ParseJsonEachRowInto`、`ParseTsvWithNamesAndTypes`、`EncodeJsonEachRowBatch`、`EncodeJsonEachRowBatchInto`
 
-## 性能基准（`Lin 0.22.0-rc.1`，Apple M6 `aarch64-macos`，`samples=5, time=200ms`）
+## 性能基准（`Lin 0.22.0`，Apple Silicon `aarch64-macos`，`--opt speed --time 100ms --samples 3`）
 
-实跑 `lin bench . --samples 5 --time 200ms`：
+实跑 `lin bench --opt speed --time 100ms --samples 3 --compare pre_opt .`：
 
-| 基准测试 | `0.1.4` 基线 | `0.1.5` | 加速比 | 吞吐 | 每次分配（`0.1.4` → `0.1.5`） |
+| 基准测试 | `0.1.6` 基线 | `0.1.7` | 变化 | 吞吐 | 每次分配（`0.1.6` → `0.1.7`） |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `BenchParseJsonEachRow1kInto`（复用 `List[String]`） | `2.0 ms` | **`273.8 us`** | **7.30x** | **`195.9 MB/s`** | `782.0 KB / 4010` → **`0 B / 0`** |
-| `BenchParseJsonEachRow1k` | `2.0 ms` | **`275.2 us`** | **7.27x** | **`194.9 MB/s`** | `782.0 KB / 4010` → **`41.2 KB / 3`** |
-| `BenchEncodeGzipBatch1k` | `3.2 ms` | **`1.4 ms`** | **2.29x** | **`38.7 MB/s`** | `1.4 MB / 4035` → **`643.0 KB / 33`** |
-| `BenchParseTsv1k` | `612.3 us` | **`300.5 us`** | **2.04x** | **`54.0 MB/s`** | `234.7 KB / 3037` → **`83.9 KB / 30`** |
-| `BenchBuildParamUrlToBuilder`（复用 `StringBuilder`） | `3.4 us` | **`1.9 us`** | **1.79x** | `-` | `1.0 KB / 20` → **`115 B / 2`** |
-| `BenchBuildParamUrl` | `3.4 us` | **`2.2 us`** | **1.55x** | `-` | `1.0 KB / 20` → **`402 B / 4`** |
-| `BenchEncodeJsonBatch1kRawInto`（非压缩，复用 `List[U8]`） | `-` | **`324.4 us`** | `-` | **`165.3 MB/s`** | **`0 B / 0`** |
-| `BenchNativeBlockEncode1kInto`（1000 行 × 4 列，复用 `List[U8]`） | `-` | **`106.8 us`** | `-` | **`280.7 MB/s`** | **`0 B / 0`** |
-| `BenchNativeBlockDecode1k`（1000 行 × 4 列） | `-` | **`182.8 us`** | `-` | **`164.0 MB/s`** | **`54.8 KB / 994`** |
+| `BenchParseJsonEachRow1k` | `362.7 us` | **`215.5 us`** | **-40.6%** | **`248.9 MB/s`** | `41.2 KB / 3` → **`41.2 KB / 3`** |
+| `BenchParseJsonEachRow1kInto`（复用 `List[String]`） | `354.6 us` | **`215.5 us`** | **-39.2%** | **`248.9 MB/s`** | `0 B / 0` → **`0 B / 0`** |
+| `BenchParseTsv1k` | `297.7 us` | **`246.3 us`** | **-17.3%** | **`65.9 MB/s`** | `83.9 KB / 30` → **`83.9 KB / 26`** |
+| `BenchEncodeGzipBatch1k` | `1.2 ms` | **`1.1 ms`** | **-10.1%** | **`50.0 MB/s`** | `259.0 KB / 33` → **`259.0 KB / 33`** |
+| `BenchEncodeJsonBatch1kRawInto`（非压缩，复用 `List[U8]`） | `398.4 us` | **`280.0 us`** | **-29.7%** | **`191.5 MB/s`** | `0 B / 0` → **`0 B / 0`** |
+| `BenchBuildParamUrl` | `2.1 us` | **`1.6 us`** | **-21.1%** | `-` | `406 B / 4` → **`296 B / 2`** |
+| `BenchBuildParamUrlToBuilder`（复用 `StringBuilder`） | `1.9 us` | **`1.4 us`** | **-24.0%** | `-` | `107 B / 2` → **`0 B / 0`** |
+| `BenchNativeBlockEncode1kInto`（1000 行 × 4 列，复用 `List[U8]`） | `113.5 us` | **`75.7 us`** | **-33.3%** | **`396.1 MB/s`** | `0 B / 0` → **`0 B / 0`** |
+| `BenchNativeBlockDecode1k`（1000 行 × 4 列） | `174.4 us` | **`105.1 us`** | **-39.8%** | **`285.4 MB/s`** | `55.2 KB / 1018` → **`47.5 KB / 15`** |
 
 ## 测试
 
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed .
 lin test --no-cache --race -v .
 ```
 
-`Lin 0.22.0-rc.1` 实测：`12 passed`（`1.49s`），`--race` `12 passed`（`1.80s`），`0 unsafe`，`pure: true`。
+`Lin 0.22.0` 实测：`13 passed`（默认、`--opt speed` 与 `--race` 全通过），`0 unsafe`，`pure: true`。
 
 ## 已知限制（Known Limitations）
 
-- Native TCP 当前提供纯 Sans-IO 线协议编解码器（`src/native_protocol.lin`）；托管网络客户端基于 HTTP 接口（`ClickHouseClient` / `ClusterClient`）。
+- Native TCP 当前提供纯 Sans-IO 线协议编解码器（`src/native_wire.lin`、`src/native_block_enc.lin`、`src/native_block_dec.lin`、`src/native_packets.lin`）；托管网络客户端基于 HTTP 接口（`ClickHouseClient` / `ClusterClient`）。
 - `QueryJsonEachRow` 与 `QueryTsv` 在内存中按 `maxResponseBytes` 有界缓冲完整响应体；如需分块增量处理请使用 `StreamRows`。
-- `src/client.lin` 中将 `grove.http` 别名导入为 `gh`，用于规避与传递依赖 `std.http` 的模块短名冲突。
 
 ## 许可证
 

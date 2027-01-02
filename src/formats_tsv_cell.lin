@@ -1,0 +1,324 @@
+//! Sans-IO TSV field unescaping, JSON string escaping, and ClickHouse type classification
+//! helpers for `TabSeparatedWithNamesAndTypes` and `StreamRows`.
+
+import std.strings
+
+const JSON_HEX_LOWER: Slice[U8] = b"0123456789abcdef"
+
+const TSV_COL_STR: U8 = 0u8
+const TSV_COL_NUM: U8 = 1u8
+const TSV_COL_BOOL: U8 = 2u8
+
+@NoGC
+fun HasBackslashSlice(bs: Slice[U8], start: I64, end: I64) -> Bool {
+	var i = start
+	for i < end {
+		if bs[i] == b'\\' {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+@Inline
+@NoGC
+fun DecodeTsvEscapeByte(esc: U8) -> U8 {
+	if esc == b'b' {
+		0x08u8
+	} else if esc == b'f' {
+		0x0Cu8
+	} else if esc == b'r' {
+		b'\r'
+	} else if esc == b'n' {
+		b'\n'
+	} else if esc == b't' {
+		b'\t'
+	} else if esc == b'0' {
+		0u8
+	} else {
+		esc
+	}
+}
+
+/// Unescapes a single ClickHouse TabSeparated field value.
+pub fun UnescapeTsvField(raw: Slice[U8]) -> String ! ClickHouseError {
+	if !HasBackslashSlice(raw, 0, raw.Len()) {
+		return .Ok(String.FromBytes(raw))
+	}
+	let out = List[U8].WithCapacity(raw.Len())
+	var i: I64 = 0
+	for i < raw.Len() {
+		let b = raw[i]
+		if b == b'\\' {
+			i += 1
+			if i >= raw.Len() {
+				return .Err(ErrFormatParse("trailing backslash in TSV field"))
+			}
+			out.Push(DecodeTsvEscapeByte(raw[i]))
+		} else {
+			out.Push(b)
+		}
+		i += 1
+	}
+	.Ok(String.FromBytes(out.AsSlice()))
+}
+
+@Inline
+@NoGC
+fun JsonFirstEscapeByte(bytes: Slice[U8]) -> I64 {
+	let n = bytes.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b == b'"' || b == b'\\' || b < 0x20u8 {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+@Inline
+fun AppendJsonEscapedByte(sb: StringBuilder, b: U8) {
+	if b == b'"' {
+		sb.Append(#"\""#)
+	} else if b == b'\\' {
+		sb.Append(#"\\"#)
+	} else if b == 0x08u8 {
+		sb.Append("\\b")
+	} else if b == 0x0Cu8 {
+		sb.Append("\\f")
+	} else if b == b'\n' {
+		sb.Append("\\n")
+	} else if b == b'\r' {
+		sb.Append("\\r")
+	} else if b == b'\t' {
+		sb.Append("\\t")
+	} else if b < 0x20u8 {
+		sb.Append("\\u00")
+		sb.AppendByte(JSON_HEX_LOWER[(b >> 4) as I64])
+		sb.AppendByte(JSON_HEX_LOWER[(b & 0x0Fu8) as I64])
+	} else {
+		sb.AppendByte(b)
+	}
+}
+
+fun AppendJsonEscapedSlice(sb: StringBuilder, bytes: Slice[U8]) {
+	let firstEsc = JsonFirstEscapeByte(bytes)
+	sb.AppendByte(b'"')
+	if firstEsc < 0 {
+		sb.AppendSlice(bytes)
+		sb.AppendByte(b'"')
+		return
+	}
+	let n = bytes.Len()
+	var segStart: I64 = 0
+	var i = firstEsc
+	for i < n {
+		let b = bytes[i]
+		if b == b'"' || b == b'\\' || b < 0x20u8 {
+			if i > segStart {
+				sb.AppendSlice(bytes[segStart..i])
+			}
+			AppendJsonEscapedByte(sb, b)
+			segStart = i + 1
+		}
+		i += 1
+	}
+	if n > segStart {
+		sb.AppendSlice(bytes[segStart..n])
+	}
+	sb.AppendByte(b'"')
+}
+
+fun AppendTsvUnescapedAsJson(sb: StringBuilder, raw: Slice[U8], firstSpecial: I64) -> Unit ! ClickHouseError {
+	sb.AppendByte(b'"')
+	let n = raw.Len()
+	var segStart: I64 = 0
+	var i = firstSpecial
+	for i < n {
+		let b = raw[i]
+		if b == b'\\' {
+			if i > segStart {
+				sb.AppendSlice(raw[segStart..i])
+			}
+			i += 1
+			if i >= n {
+				return .Err(ErrFormatParse("trailing backslash in TSV field"))
+			}
+			AppendJsonEscapedByte(sb, DecodeTsvEscapeByte(raw[i]))
+			segStart = i + 1
+		} else if b == b'"' || b < 0x20u8 {
+			if i > segStart {
+				sb.AppendSlice(raw[segStart..i])
+			}
+			AppendJsonEscapedByte(sb, b)
+			segStart = i + 1
+		}
+		i += 1
+	}
+	if n > segStart {
+		sb.AppendSlice(raw[segStart..n])
+	}
+	sb.AppendByte(b'"')
+	.Ok(.())
+}
+
+@NoGC
+fun IsValidJsonNumberSlice(raw: Slice[U8]) -> Bool {
+	let n = raw.Len()
+	if n == 0 {
+		return false
+	}
+	var i: I64 = 0
+	if raw[i] == b'-' {
+		i += 1
+		if i >= n {
+			return false
+		}
+	}
+	if raw[i] == b'0' {
+		i += 1
+	} else if raw[i] >= b'1' && raw[i] <= b'9' {
+		i += 1
+		for i < n && IsDigitByte(raw[i]) {
+			i += 1
+		}
+	} else {
+		return false
+	}
+	if i < n && raw[i] == b'.' {
+		i += 1
+		if i >= n || !IsDigitByte(raw[i]) {
+			return false
+		}
+		for i < n && IsDigitByte(raw[i]) {
+			i += 1
+		}
+	}
+	if i < n && (raw[i] == b'e' || raw[i] == b'E') {
+		i += 1
+		if i < n && (raw[i] == b'+' || raw[i] == b'-') {
+			i += 1
+		}
+		if i >= n || !IsDigitByte(raw[i]) {
+			return false
+		}
+		for i < n && IsDigitByte(raw[i]) {
+			i += 1
+		}
+	}
+	i == n
+}
+
+fun AppendTsvCellJsonByKind(
+	sb: StringBuilder,
+	bs: Slice[U8],
+	start: I64,
+	end: I64,
+	kind: U8,
+) -> Unit ! ClickHouseError {
+	let cellLen = end - start
+	if cellLen == 2 && bs[start] == b'\\' && bs[start + 1] == b'N' {
+		sb.Append("null")
+		return .Ok(.())
+	}
+	if kind == TSV_COL_BOOL {
+		if (cellLen == 1 && bs[start] == b'1') ||
+				(cellLen == 4 && bs[start] == b't' && bs[start + 1] == b'r' &&
+				bs[start + 2] == b'u' && bs[start + 3] == b'e') {
+			sb.Append("true")
+			return .Ok(.())
+		}
+		if (cellLen == 1 && bs[start] == b'0') ||
+				(cellLen == 5 && bs[start] == b'f' && bs[start + 1] == b'a' &&
+				bs[start + 2] == b'l' && bs[start + 3] == b's' && bs[start + 4] == b'e') {
+			sb.Append("false")
+			return .Ok(.())
+		}
+	}
+	let raw = bs[start..end]
+	if kind == TSV_COL_NUM && IsValidJsonNumberSlice(raw) {
+		sb.AppendSlice(raw)
+		return .Ok(.())
+	}
+	let firstSpecial = JsonFirstEscapeByte(raw)
+	if firstSpecial < 0 {
+		sb.AppendByte(b'"')
+		sb.AppendSlice(raw)
+		sb.AppendByte(b'"')
+		return .Ok(.())
+	}
+	AppendTsvUnescapedAsJson(sb, raw, firstSpecial)
+}
+
+fun AppendTsvCellJsonSlice(
+	sb: StringBuilder,
+	bs: Slice[U8],
+	start: I64,
+	end: I64,
+	isNum: Bool,
+	isBool: Bool,
+) -> Unit ! ClickHouseError {
+	let kind = if isBool {
+		TSV_COL_BOOL
+	} else if isNum {
+		TSV_COL_NUM
+	} else {
+		TSV_COL_STR
+	}
+	AppendTsvCellJsonByKind(sb, bs, start, end, kind)
+}
+
+@NoGC
+fun UnwrapChTypeSlice(raw: Slice[U8]) -> Slice[U8] {
+	let tr = TrimRange(raw, 0, raw.Len())
+	var s = tr.0
+	var e = tr.1
+	for true {
+		let cur = raw[s..e]
+		if cur.Len() > 10 && cur[cur.Len() - 1] == b')' && SliceStartsWith(cur, b"Nullable(") {
+			let inner = TrimRange(raw, s + 9, e - 1)
+			s = inner.0
+			e = inner.1
+		} else if cur.Len() > 16 && cur[cur.Len() - 1] == b')' && SliceStartsWith(cur, b"LowCardinality(") {
+			let inner = TrimRange(raw, s + 15, e - 1)
+			s = inner.0
+			e = inner.1
+		} else {
+			break
+		}
+	}
+	raw[s..e]
+}
+
+fun UnwrapChType(colType: String) -> String {
+	let raw = colType.Bytes()
+	let unwrapped = UnwrapChTypeSlice(raw)
+	if unwrapped.Len() == raw.Len() {
+		colType
+	} else {
+		String.FromBytes(unwrapped)
+	}
+}
+
+@NoGC
+fun ClassifyChColumnTypeSlice(raw: Slice[U8]) -> U8 {
+	let bt = UnwrapChTypeSlice(raw)
+	if SliceEquals(bt, b"Bool") {
+		return TSV_COL_BOOL
+	}
+	if SliceEquals(bt, b"Int8") || SliceEquals(bt, b"Int16") || SliceEquals(bt, b"Int32") ||
+			SliceEquals(bt, b"Int64") || SliceEquals(bt, b"UInt8") || SliceEquals(bt, b"UInt16") ||
+			SliceEquals(bt, b"UInt32") || SliceEquals(bt, b"UInt64") ||
+			SliceEquals(bt, b"Float32") || SliceEquals(bt, b"Float64") ||
+			SliceStartsWith(bt, b"Decimal") {
+		return TSV_COL_NUM
+	}
+	TSV_COL_STR
+}
+
+fun IsChNumericType(baseType: String) -> Bool {
+	ClassifyChColumnTypeSlice(baseType.Bytes()) == TSV_COL_NUM
+}

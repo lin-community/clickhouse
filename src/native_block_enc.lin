@@ -1,0 +1,220 @@
+//! ClickHouse Native TCP columnar `Data` block types and encoders
+//! (`UInt64`, `Int64`, `Float64`, `String`).
+
+/// Typed columnar payload inside a ClickHouse Native `Data` block.
+pub enum NativeColumn {
+	UInt64(List[U64])
+	Int64(List[I64])
+	Float64(List[F64])
+	Str(List[String])
+}
+
+def NativeColumn {
+	/// Returns the ClickHouse column type name (`"UInt64"`, `"Int64"`, `"Float64"`, or `"String"`).
+	pub fun TypeName(self) -> String {
+		match self {
+			.UInt64(_) => "UInt64"
+			.Int64(_) => "Int64"
+			.Float64(_) => "Float64"
+			.Str(_) => "String"
+		}
+	}
+
+	/// Returns the number of elements in this column.
+	pub fun Len(self) -> I64 {
+		match self {
+			.UInt64(xs) => xs.Len()
+			.Int64(xs) => xs.Len()
+			.Float64(xs) => xs.Len()
+			.Str(xs) => xs.Len()
+		}
+	}
+}
+
+/// Named column entry inside a `NativeBlock`.
+pub struct NamedNativeColumn {
+	pub name: String
+	pub data: NativeColumn
+}
+
+/// ClickHouse Native TCP columnar `Data` block.
+pub struct NativeBlock {
+	pub tempTable: String = ""
+	pub isOverflow: Bool = false
+	pub bucketNum: I32 = -1 as I32
+	pub columns: List[NamedNativeColumn] = []
+}
+
+fun EncodeU64Column(out: List[U8], xs: List[U64], buf: Slice[U8]) {
+	let n = xs.Len()
+	out.Reserve(n * 8)
+	var ri: I64 = 0
+	for ri < n {
+		var off: I64 = 0
+		for ri + 4 <= n && off + 32 <= buf.Len() {
+			PutU64LEAt(buf, off, xs[ri])
+			PutU64LEAt(buf, off + 8, xs[ri + 1])
+			PutU64LEAt(buf, off + 16, xs[ri + 2])
+			PutU64LEAt(buf, off + 24, xs[ri + 3])
+			off += 32
+			ri += 4
+		}
+		for ri < n && off + 8 <= buf.Len() {
+			PutU64LEAt(buf, off, xs[ri])
+			off += 8
+			ri += 1
+		}
+		out.AppendSlice(buf[0..off])
+	}
+}
+
+fun EncodeI64Column(out: List[U8], xs: List[I64], buf: Slice[U8]) {
+	let n = xs.Len()
+	out.Reserve(n * 8)
+	var ri: I64 = 0
+	for ri < n {
+		var off: I64 = 0
+		for ri + 4 <= n && off + 32 <= buf.Len() {
+			PutU64LEAt(buf, off, xs[ri] as U64)
+			PutU64LEAt(buf, off + 8, xs[ri + 1] as U64)
+			PutU64LEAt(buf, off + 16, xs[ri + 2] as U64)
+			PutU64LEAt(buf, off + 24, xs[ri + 3] as U64)
+			off += 32
+			ri += 4
+		}
+		for ri < n && off + 8 <= buf.Len() {
+			PutU64LEAt(buf, off, xs[ri] as U64)
+			off += 8
+			ri += 1
+		}
+		out.AppendSlice(buf[0..off])
+	}
+}
+
+fun EncodeF64Column(out: List[U8], xs: List[F64], buf: Slice[U8]) {
+	let n = xs.Len()
+	out.Reserve(n * 8)
+	var ri: I64 = 0
+	for ri < n {
+		var off: I64 = 0
+		for ri + 4 <= n && off + 32 <= buf.Len() {
+			PutU64LEAt(buf, off, xs[ri].ToBits())
+			PutU64LEAt(buf, off + 8, xs[ri + 1].ToBits())
+			PutU64LEAt(buf, off + 16, xs[ri + 2].ToBits())
+			PutU64LEAt(buf, off + 24, xs[ri + 3].ToBits())
+			off += 32
+			ri += 4
+		}
+		for ri < n && off + 8 <= buf.Len() {
+			PutU64LEAt(buf, off, xs[ri].ToBits())
+			off += 8
+			ri += 1
+		}
+		out.AppendSlice(buf[0..off])
+	}
+}
+
+fun EncodeStrColumn(out: List[U8], xs: List[String], buf: Slice[U8]) {
+	let n = xs.Len()
+	let cap = buf.Len()
+	var totalBytes: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let slen = xs[i].Len()
+		totalBytes += slen + (if slen < 128 { 1 } else { 5 })
+		i += 1
+	}
+	out.Reserve(totalBytes)
+	var off: I64 = 0
+	i = 0
+	for i < n {
+		let s = xs[i]
+		let slen = s.Len()
+		if slen < 128 && 1 + slen <= cap {
+			if off + 1 + slen > cap {
+				out.AppendSlice(buf[0..off])
+				off = 0
+			}
+			buf[off] = slen as U8
+			off += 1
+			let sb = s.Bytes()
+			var j: I64 = 0
+			for j < slen {
+				buf[off + j] = sb[j]
+				j += 1
+			}
+			off += slen
+		} else {
+			if off > 0 {
+				out.AppendSlice(buf[0..off])
+				off = 0
+			}
+			WriteChString(out, s)
+		}
+		i += 1
+	}
+	if off > 0 {
+		out.AppendSlice(buf[0..off])
+	}
+}
+
+/// Encodes a ClickHouse Native `Data` block packet into `out` (clearing `out` first).
+pub fun EncodeNativeBlockPacketInto(packetType: U64, block: NativeBlock, out: List[U8]) -> Unit ! ClickHouseError {
+	let colCount = block.columns.Len()
+	let rowCount = if colCount > 0 {
+		block.columns[0].data.Len()
+	} else {
+		0
+	}
+	var ci: I64 = 0
+	for ci < colCount {
+		if block.columns[ci].data.Len() != rowCount {
+			return .Err(ErrNativeConfig("native block: mismatched column row counts"))
+		}
+		ci += 1
+	}
+
+	out.Clear()
+	out.Reserve(64 + colCount * (16 + rowCount * 8))
+	EncodeUvarint(out, packetType)
+	WriteChString(out, block.tempTable)
+	// BlockInfo: field 1 = is_overflows (U8), field 2 = bucket_num (I32LE), 0 = end
+	out.Push(1u8)
+	out.Push(if block.isOverflow { 1u8 } else { 0u8 })
+	out.Push(2u8)
+	WriteU32LE(out, block.bucketNum as U32)
+	out.Push(0u8)
+
+	EncodeUvarint(out, colCount as U64)
+	EncodeUvarint(out, rowCount as U64)
+
+	let chunk = Array[U8, 256].Zero()
+	let chunkSlice = chunk.AsSlice()
+	ci = 0
+	for ci < colCount {
+		let col = block.columns[ci]
+		WriteChString(out, col.name)
+		WriteChString(out, col.data.TypeName())
+		match col.data {
+			.UInt64(xs) => EncodeU64Column(out, xs, chunkSlice)
+			.Int64(xs) => EncodeI64Column(out, xs, chunkSlice)
+			.Float64(xs) => EncodeF64Column(out, xs, chunkSlice)
+			.Str(xs) => EncodeStrColumn(out, xs, chunkSlice)
+		}
+		ci += 1
+	}
+	.Ok(.())
+}
+
+/// Encodes a ClickHouse Native `Data` block packet (packetType = `NATIVE_SERVER_DATA` or `NATIVE_CLIENT_DATA`).
+pub fun EncodeNativeBlockPacket(packetType: U64, block: NativeBlock) -> List[U8] ! ClickHouseError {
+	let colCount = block.columns.Len()
+	let rowCount = if colCount > 0 {
+		block.columns[0].data.Len()
+	} else {
+		0
+	}
+	let out = List[U8].WithCapacity(64 + colCount * (16 + rowCount * 8))
+	try EncodeNativeBlockPacketInto(packetType, block, out)
+	.Ok(out)
+}

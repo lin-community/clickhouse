@@ -337,6 +337,18 @@ fun AppendUrlEncoded(sb: StringBuilder, s: String) {
 	}
 }
 
+@Inline
+fun AppendQueryParamEntry(sb: StringBuilder, hasQuery: Bool, k: String, v: String) -> Unit ! ClickHouseError {
+	if !ValidateParamName(k) {
+		return .Err(ClickHouseError.New(.InvalidConfig, "invalid query parameter name: " + k))
+	}
+	sb.Append(if hasQuery { "&param_" } else { "?param_" })
+	sb.Append(k)
+	sb.AppendByte(b'=')
+	AppendUrlEncoded(sb, v)
+	.Ok(.())
+}
+
 /// Appends a ClickHouse query URL with validated `param_<name>=<encoded>` bindings,
 /// optional `readonly=1`, and optional `session_id=<encoded>` into `sb` without clearing `sb` first.
 pub fun BuildQueryUrlToBuilder(
@@ -373,29 +385,37 @@ pub fun BuildQueryUrlToBuilder(
 	let pLen = params.Len()
 	if pLen == 1 {
 		for k, v in params {
-			if !ValidateParamName(k) {
-				return .Err(ClickHouseError.New(.InvalidConfig, "invalid query parameter name: " + k))
-			}
-			sb.Append(if hasQuery { "&param_" } else { "?param_" })
-			sb.Append(k)
-			sb.AppendByte(b'=')
-			AppendUrlEncoded(sb, v)
+			try AppendQueryParamEntry(sb, hasQuery, k, v)
 		}
-	} else if pLen > 1 {
+	} else if pLen > 1 && pLen <= 8 {
+		var ks: Array[String, 8] = ["", "", "", "", "", "", "", ""]
+		var vs: Array[String, 8] = ["", "", "", "", "", "", "", ""]
+		var count: I64 = 0
+		for k, v in params {
+			var idx = count
+			for idx > 0 && ks[idx - 1] > k {
+				ks[idx] = ks[idx - 1]
+				vs[idx] = vs[idx - 1]
+				idx -= 1
+			}
+			ks[idx] = k
+			vs[idx] = v
+			count += 1
+		}
+		var i: I64 = 0
+		for i < count {
+			try AppendQueryParamEntry(sb, hasQuery, ks[i], vs[i])
+			hasQuery = true
+			i += 1
+		}
+	} else if pLen > 8 {
 		let keys = params.Keys()
 		keys.Sort()
 		var i: I64 = 0
 		for i < keys.Len() {
 			let k = keys[i]
-			if !ValidateParamName(k) {
-				return .Err(ClickHouseError.New(.InvalidConfig, "invalid query parameter name: " + k))
-			}
-			sb.Append(if hasQuery { "&param_" } else { "?param_" })
-			sb.Append(k)
-			sb.AppendByte(b'=')
-			if let .Some(v) = params.Get(k) {
-				AppendUrlEncoded(sb, v)
-			}
+			let v = params.Get(k) ?? ""
+			try AppendQueryParamEntry(sb, hasQuery, k, v)
 			hasQuery = true
 			i += 1
 		}

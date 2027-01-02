@@ -1,0 +1,312 @@
+//! ClickHouse Native TCP columnar `Data` block decoders
+//! (`UInt64`, `Int64`, `Float64`, `String`) with strict pre-allocation caps.
+
+import std.strings
+
+const NATIVE_STR_ARENA_MAX_BYTES: I64 = 262144
+
+fun DecodeBlockInfo(data: Slice[U8], pos: I64) -> struct(Bool, I32, I64) ! ClickHouseError {
+	var cur = pos
+	var isOverflow = false
+	var bucketNum: I32 = -1 as I32
+	var infoFields: I64 = 0
+	for true {
+		let fp = try DecodeUvarint(data, cur)
+		cur = fp.1
+		if fp.0 == 0u64 {
+			return .Ok(.(isOverflow, bucketNum, cur))
+		}
+		infoFields += 1
+		if infoFields > 16 {
+			return .Err(ErrNativeParse("native block: too many BlockInfo fields"))
+		}
+		if fp.0 == 1u64 {
+			let bp = try ReadU8Checked(data, cur)
+			isOverflow = bp.0 != 0u8
+			cur = bp.1
+		} else if fp.0 == 2u64 {
+			let ip = try ReadU32LEChecked(data, cur)
+			bucketNum = ip.0 as I32
+			cur = ip.1
+		} else {
+			return .Err(ErrNativeParse("native block: unknown BlockInfo field number"))
+		}
+	}
+	.Ok(.(isOverflow, bucketNum, cur))
+}
+
+fun DecodeU64Column(data: Slice[U8], pos: I64, numRows: I64) -> struct(NativeColumn, I64) ! ClickHouseError {
+	if numRows > (data.Len() - pos) / 8 {
+		return .Err(ErrNativeParse("native block: truncated UInt64 column"))
+	}
+	let vals = List[U64].WithCapacity(numRows)
+	var cur = pos
+	var ri: I64 = 0
+	for ri + 4 <= numRows {
+		vals.Push(ReadU64LEAt(data, cur))
+		vals.Push(ReadU64LEAt(data, cur + 8))
+		vals.Push(ReadU64LEAt(data, cur + 16))
+		vals.Push(ReadU64LEAt(data, cur + 24))
+		cur += 32
+		ri += 4
+	}
+	for ri < numRows {
+		vals.Push(ReadU64LEAt(data, cur))
+		cur += 8
+		ri += 1
+	}
+	.Ok(.(.UInt64(vals), cur))
+}
+
+fun DecodeI64Column(data: Slice[U8], pos: I64, numRows: I64) -> struct(NativeColumn, I64) ! ClickHouseError {
+	if numRows > (data.Len() - pos) / 8 {
+		return .Err(ErrNativeParse("native block: truncated Int64 column"))
+	}
+	let vals = List[I64].WithCapacity(numRows)
+	var cur = pos
+	var ri: I64 = 0
+	for ri + 4 <= numRows {
+		vals.Push(ReadU64LEAt(data, cur) as I64)
+		vals.Push(ReadU64LEAt(data, cur + 8) as I64)
+		vals.Push(ReadU64LEAt(data, cur + 16) as I64)
+		vals.Push(ReadU64LEAt(data, cur + 24) as I64)
+		cur += 32
+		ri += 4
+	}
+	for ri < numRows {
+		vals.Push(ReadU64LEAt(data, cur) as I64)
+		cur += 8
+		ri += 1
+	}
+	.Ok(.(.Int64(vals), cur))
+}
+
+fun DecodeF64Column(data: Slice[U8], pos: I64, numRows: I64) -> struct(NativeColumn, I64) ! ClickHouseError {
+	if numRows > (data.Len() - pos) / 8 {
+		return .Err(ErrNativeParse("native block: truncated Float64 column"))
+	}
+	let vals = List[F64].WithCapacity(numRows)
+	var cur = pos
+	var ri: I64 = 0
+	for ri + 4 <= numRows {
+		vals.Push(F64.FromBits(ReadU64LEAt(data, cur)))
+		vals.Push(F64.FromBits(ReadU64LEAt(data, cur + 8)))
+		vals.Push(F64.FromBits(ReadU64LEAt(data, cur + 16)))
+		vals.Push(F64.FromBits(ReadU64LEAt(data, cur + 24)))
+		cur += 32
+		ri += 4
+	}
+	for ri < numRows {
+		vals.Push(F64.FromBits(ReadU64LEAt(data, cur)))
+		cur += 8
+		ri += 1
+	}
+	.Ok(.(.Float64(vals), cur))
+}
+
+@Inline
+@NoGC
+fun ReadValidatedStrSpan(data: Slice[U8], pos: I64) -> struct(I64, I64) {
+	let b = data[pos]
+	if b < 0x80u8 {
+		return .(b as I64, pos + 1)
+	}
+	var acc: U64 = (b & 0x7Fu8) as U64
+	var shift: U64 = 7u64
+	var i = pos + 1
+	for true {
+		let cur = data[i] as U64
+		acc = acc | ((cur & 0x7Fu64) << shift)
+		i += 1
+		if (cur & 0x80u64) == 0u64 {
+			return .(acc as I64, i)
+		}
+		shift += 7u64
+	}
+	.(0, pos)
+}
+
+fun ScanStrColumnBounds(
+	data: Slice[U8],
+	pos: I64,
+	numRows: I64,
+	limits: NativeCodecLimits,
+) -> struct(I64, I64) ! ClickHouseError {
+	let dataLen = data.Len()
+	let maxStr = limits.maxStringBytes as U64
+	var cur = pos
+	var totalBytes: I64 = 0
+	var ri: I64 = 0
+	for ri < numRows {
+		if cur >= dataLen {
+			return .Err(ErrNativeParse("native: unexpected EOF reading LEB128 varint"))
+		}
+		var slen: I64 = 0
+		let first = data[cur]
+		if first < 0x80u8 {
+			slen = first as I64
+			cur += 1
+			if slen as U64 > maxStr {
+				return .Err(ErrNativeLimit("native: string exceeds maxStringBytes"))
+			}
+		} else {
+			let lp = try DecodeUvarint(data, cur)
+			if lp.0 > maxStr {
+				return .Err(ErrNativeLimit("native: string exceeds maxStringBytes"))
+			}
+			slen = lp.0 as I64
+			cur = lp.1
+		}
+		if slen < 0 || dataLen - cur < slen {
+			return .Err(ErrNativeParse("native: truncated string payload"))
+		}
+		totalBytes += slen
+		cur += slen
+		ri += 1
+	}
+	.Ok(.(totalBytes, cur))
+}
+
+fun DecodeStrColumn(
+	data: Slice[U8],
+	pos: I64,
+	numRows: I64,
+	limits: NativeCodecLimits,
+) -> struct(NativeColumn, I64) ! ClickHouseError {
+	if numRows > data.Len() - pos {
+		return .Err(ErrNativeParse("native block: truncated String column"))
+	}
+	let vals = List[String].WithCapacity(numRows)
+	if numRows == 0 {
+		return .Ok(.(.Str(vals), pos))
+	}
+	let scan = try ScanStrColumnBounds(data, pos, numRows, limits)
+	let totalBytes = scan.0
+	let endPos = scan.1
+	if totalBytes == 0 {
+		var ri: I64 = 0
+		for ri < numRows {
+			vals.Push("")
+			ri += 1
+		}
+		return .Ok(.(.Str(vals), endPos))
+	}
+	if totalBytes > NATIVE_STR_ARENA_MAX_BYTES {
+		var cur = pos
+		var ri: I64 = 0
+		for ri < numRows {
+			let sp = ReadValidatedStrSpan(data, cur)
+			let slen = sp.0
+			let next = sp.1
+			vals.Push(if slen == 0 {
+				""
+			} else {
+				String.FromBytes(data[next..next + slen])
+			})
+			cur = next + slen
+			ri += 1
+		}
+		return .Ok(.(.Str(vals), endPos))
+	}
+	let sb = StringBuilder.WithCapacity(totalBytes)
+	var cur = pos
+	var ri: I64 = 0
+	for ri < numRows {
+		let sp = ReadValidatedStrSpan(data, cur)
+		let slen = sp.0
+		let next = sp.1
+		if slen > 0 {
+			sb.AppendSlice(data[next..next + slen])
+		}
+		cur = next + slen
+		ri += 1
+	}
+	let arena = sb.Build()
+	cur = pos
+	var off: I64 = 0
+	ri = 0
+	for ri < numRows {
+		let sp = ReadValidatedStrSpan(data, cur)
+		let slen = sp.0
+		let next = sp.1
+		vals.Push(if slen == 0 {
+			""
+		} else {
+			arena.Slice(off, off + slen)
+		})
+		off += slen
+		cur = next + slen
+		ri += 1
+	}
+	.Ok(.(.Str(vals), endPos))
+}
+
+fun ReadChStringSlice(
+	data: Slice[U8],
+	pos: I64,
+	limits: NativeCodecLimits,
+) -> struct(Slice[U8], I64) ! ClickHouseError {
+	let lp = try DecodeUvarint(data, pos)
+	if lp.0 > limits.maxStringBytes as U64 {
+		return .Err(ErrNativeLimit("native: string exceeds maxStringBytes"))
+	}
+	let slen = lp.0 as I64
+	let nextPos = lp.1
+	if slen < 0 || data.Len() - nextPos < slen {
+		return .Err(ErrNativeParse("native: truncated string payload"))
+	}
+	.Ok(.(data[nextPos..nextPos + slen], nextPos + slen))
+}
+
+/// Decodes a ClickHouse Native `Data` block starting after the packet type varint,
+/// enforcing `limits.maxColumns`, `limits.maxRows`, and `limits.maxStringBytes` before allocation.
+pub fun DecodeNativeBlockBody(
+	data: Slice[U8],
+	pos: I64,
+	limits: NativeCodecLimits,
+) -> struct(NativeBlock, I64) ! ClickHouseError {
+	try limits.Validate()
+	let pTemp = try ReadChString(data, pos, limits)
+	let info = try DecodeBlockInfo(data, pTemp.1)
+	let pCols = try DecodeUvarint(data, info.2)
+	if pCols.0 > limits.maxColumns as U64 {
+		return .Err(ErrNativeLimit("native block: column count exceeds maxColumns"))
+	}
+	let numCols = pCols.0 as I64
+	let pRows = try DecodeUvarint(data, pCols.1)
+	if pRows.0 > limits.maxRows as U64 {
+		return .Err(ErrNativeLimit("native block: row count exceeds maxRows"))
+	}
+	let numRows = pRows.0 as I64
+	var cur = pRows.1
+
+	let columns = List[NamedNativeColumn].WithCapacity(numCols)
+	var ci: I64 = 0
+	for ci < numCols {
+		let pName = try ReadChString(data, cur, limits)
+		let pType = try ReadChStringSlice(data, pName.1, limits)
+		cur = pType.1
+		let typeBytes = pType.0
+		let colRes = if SliceEquals(typeBytes, b"UInt64") {
+			try DecodeU64Column(data, cur, numRows)
+		} else if SliceEquals(typeBytes, b"Int64") {
+			try DecodeI64Column(data, cur, numRows)
+		} else if SliceEquals(typeBytes, b"Float64") {
+			try DecodeF64Column(data, cur, numRows)
+		} else if SliceEquals(typeBytes, b"String") {
+			try DecodeStrColumn(data, cur, numRows, limits)
+		} else {
+			return .Err(ErrNativeParse("native block: unsupported column type: " + String.FromBytes(typeBytes)))
+		}
+		columns.Push(NamedNativeColumn{ name: pName.0; data: colRes.0 })
+		cur = colRes.1
+		ci += 1
+	}
+
+	.Ok(.(NativeBlock{
+		tempTable: pTemp.0
+		isOverflow: info.0
+		bucketNum: info.1
+		columns: columns
+	}, cur))
+}

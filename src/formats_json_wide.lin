@@ -1,0 +1,106 @@
+//! Wide JSON object scanner (5..24 keys) and `std.json` fallback validator
+//! for non-ASCII, unicode-escaped, or >24-key ClickHouse `JSONEachRow` objects.
+
+import std.json
+
+@NoGC
+fun ScanFastJsonObjectWide(
+	bs: Slice[U8],
+	curStart: I64,
+	depth: I64,
+	wsMode: I64,
+	k0: U64,
+	k1: U64,
+	k2: U64,
+	k3: U64,
+) -> I64 {
+	let n = bs.Len()
+	let keys = Array[U64, 24].Zero()
+	let keySlice = keys.AsSlice()
+	keySlice[0] = k0
+	keySlice[1] = k1
+	keySlice[2] = k2
+	keySlice[3] = k3
+	var keyCount: I64 = 4
+	var cur = curStart
+	for true {
+		let ke = ScanFastJsonKey(bs, cur)
+		if ke < 0 {
+			return ke
+		}
+		if keyCount >= 24 {
+			return JSON_FAST_FALLBACK
+		}
+		let ks = cur + 1
+		var ki: I64 = 0
+		for ki < keyCount {
+			if PackedKeyMatches(bs, keySlice[ki], ks, ke) {
+				return JSON_FAST_INVALID
+			}
+			ki += 1
+		}
+		keySlice[keyCount] = ((ks as U64) << 32u64) | ((ke as U64) & 0xFFFFFFFFu64)
+		keyCount += 1
+
+		cur = JsonSkipWsMode(bs, ke + 1, wsMode)
+		if cur < 0 || cur >= n || bs[cur] != b':' {
+			return if cur < 0 { cur } else { JSON_FAST_INVALID }
+		}
+		let vr = ScanFastJsonValue(bs, cur + 1, depth + 1, wsMode)
+		if vr < 0 {
+			return vr
+		}
+		cur = JsonSkipWsMode(bs, vr, wsMode)
+		if cur < 0 || cur >= n {
+			return if cur < 0 { cur } else { JSON_FAST_INVALID }
+		}
+		let sep = bs[cur]
+		if sep == b'}' {
+			return cur + 1
+		}
+		if sep != b',' {
+			return JSON_FAST_INVALID
+		}
+		cur = JsonSkipWsMode(bs, cur + 1, wsMode)
+		if cur < 0 {
+			return cur
+		}
+	}
+	JSON_FAST_INVALID
+}
+
+@Cold
+fun ValidateJsonObjectFallback(row: String, invalidKind: ClickHouseErrorKind) -> Unit ! ClickHouseError {
+	let opts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: DEFAULT_MAX_JSON_DEPTH }
+	match json.ParseWith(row, opts) {
+		.Ok(v) => {
+			match v {
+				.Obj(_) => .Ok(.())
+				_ => .Err(ClickHouseError.New(invalidKind, "JSONEachRow line must be a JSON object"))
+			}
+		}
+		.Err(e) => {
+			let kind: ClickHouseErrorKind = match e.kind {
+				.MaxDepthExceeded => .LimitExceeded
+				_ => invalidKind
+			}
+			.Err(ClickHouseError.New(kind, e.message))
+		}
+	}
+}
+
+/// Validates that `bs` is a strict RFC 8259 JSON object (`{...}`) within `DEFAULT_MAX_JSON_DEPTH`,
+/// rejecting duplicate keys with zero heap allocations on the common ASCII path.
+fun ValidateJsonObjectBytes(bs: Slice[U8], invalidKind: ClickHouseErrorKind) -> Unit ! ClickHouseError {
+	let st = FastValidateJsonObjectSlice(bs)
+	if st == JSON_FAST_OK {
+		return .Ok(.())
+	}
+	if st == JSON_FAST_DEPTH {
+		return .Err(ErrFormatLimit("JSONEachRow object exceeds max depth"))
+	}
+	if st == JSON_FAST_INVALID {
+		return .Err(ClickHouseError.New(invalidKind, "invalid JSONEachRow object"))
+	}
+	ValidateJsonObjectFallback(String.FromBytes(bs), invalidKind)
+}

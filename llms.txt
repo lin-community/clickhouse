@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.21.0)
+# Lin Programming Language — LLM Reference (lin 0.22.0)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
@@ -13,7 +13,7 @@
 - **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Module `src` [Requires: `HAS_NET`]
+## Module `clickhouse` [Requires: `HAS_NET`]
 Pure-Lin ClickHouse HTTP client built on `grove.http` and `gzip`.
 - `pub struct ClickHouseClient { /* private fields */ }` — Lightweight ClickHouse HTTP client supporting parameterized queries,
 - `pub fun ClickHouseClient.New(cfg: ClickHouseConfig) -> Result[ClickHouseClient,ClickHouseError]` — Constructs a new `ClickHouseClient` after validating `cfg`.
@@ -22,6 +22,23 @@ Pure-Lin ClickHouse HTTP client built on `grove.http` and `gzip`.
 - `pub fun ClickHouseClient.QueryJsonEachRow(self, sql: String, params: Map[String,String]) -> Result[List[String],ClickHouseError]` — Executes a parameterized SQL query and parses the response as bounded `JSONEachRow`.
 - `pub fun ClickHouseClient.QueryTsv(self, sql: String, params: Map[String,String]) -> Result[ChResult,ClickHouseError]` — Executes a parameterized SQL query and parses `TabSeparatedWithNamesAndTypes` into `ChResult`.
 - `pub fun ClickHouseClient.InsertJsonEachRow(self, table: String, rowsJson: List[String]) -> Result[Unit,ClickHouseError]` — Inserts JSON object rows into `table` using `FORMAT JSONEachRow`,
+- `pub const DEFAULT_FAILOVER_COOLDOWN_MS: I64` — Default cooldown window (10 seconds) for an endpoint marked unhealthy after a failover error.
+- `pub struct EndpointPool { /* private fields */ }` — Thread-safe multi-endpoint round-robin selector with unhealthy-node cooldown tracking.
+- `pub fun EndpointPool.New(endpoints: List[String], baseCfg: ClickHouseConfig, cooldownMs: I64) -> Result[EndpointPool,ClickHouseError]` — Builds an `EndpointPool` after validating every endpoint URL with `baseCfg`.
+- `pub fun EndpointPool.Endpoints(self) -> List[String]` — Returns all normalized endpoint URLs in the pool.
+- `pub fun EndpointPool.HealthyCountAt(self, nowMs: I64) -> I64` — Returns the number of endpoints currently healthy (or past their cooldown window) at `nowMs`.
+- `pub fun EndpointPool.SelectNextAt(self, nowMs: I64) -> Result[String,ClickHouseError]` — Selects the next healthy endpoint in round-robin order at `nowMs`.
+- `pub fun EndpointPool.MarkFailureAt(self, endpoint: String, nowMs: I64, errMsg: String)` — Marks `endpoint` unhealthy until `nowMs + self.cooldownMs`.
+- `pub fun EndpointPool.MarkSuccess(self, endpoint: String)` — Marks `endpoint` healthy and clears its failure counters.
+- `pub fun IsClusterFailoverError(err: ClickHouseError) -> Bool` — Returns `true` when `err` indicates a node-level failure eligible for failover to another cluster node.
+- `pub struct ClusterClient { /* private fields */ }` — Multi-endpoint ClickHouse HTTP cluster client supporting round-robin dispatch and automatic failover.
+- `pub fun ClusterClient.New(endpoints: List[String], baseCfg: ClickHouseConfig, cooldownMs: I64) -> Result[ClusterClient,ClickHouseError]` — Creates a `ClusterClient` over `endpoints` using `baseCfg` and unhealthy-node `cooldownMs`.
+- `pub fun ClusterClient.HealthyCount(self) -> I64` — Returns the number of currently healthy endpoints in the cluster.
+- `pub fun ClusterClient.Close(self)` — Closes idle keep-alive connections across all endpoint clients.
+- `pub fun ClusterClient.Ping(self) -> Result[Unit,ClickHouseError]` — Pings a healthy cluster node with automatic failover.
+- `pub fun ClusterClient.QueryJsonEachRow(self, sql: String, params: Map[String,String]) -> Result[List[String],ClickHouseError]` — Executes `QueryJsonEachRow` across healthy nodes with round-robin and automatic failover.
+- `pub fun ClusterClient.QueryTsv(self, sql: String, params: Map[String,String]) -> Result[ChResult,ClickHouseError]` — Executes `QueryTsv` across healthy nodes with round-robin and automatic failover.
+- `pub fun ClusterClient.InsertJsonEachRow(self, table: String, rowsJson: List[String]) -> Result[Unit,ClickHouseError]` — Executes `InsertJsonEachRow` across healthy nodes with automatic failover on transport/5xx errors.
 - `pub enum ClickHouseErrorKind { InvalidConfig Http Query Parse LimitExceeded Timeout Io }` — Error categories returned by `clickhouse` operations.
 - `pub struct ClickHouseError { pub kind: ClickHouseErrorKind pub code: I64 pub status: I64 pub message: String }` — Structured error returned by all fallible `clickhouse` operations.
 - `pub fun ClickHouseError.New(kind: ClickHouseErrorKind, message: String) -> ClickHouseError` — Creates a new `ClickHouseError` with `kind` and `message`.
@@ -29,11 +46,65 @@ Pure-Lin ClickHouse HTTP client built on `grove.http` and `gzip`.
 - `pub fun ClickHouseError.KindName(self) -> String` — Returns the canonical string name of `self.kind`.
 - `pub fun ClickHouseError.ToString(self) -> String` — Formats the error as a diagnostic string with kind, optional HTTP status, and optional ClickHouse code.
 - `pub fun EnsureFormat(sql: String, formatName: String) -> String` — Ensures `sql` ends with `FORMAT <formatName>`, stripping a single trailing `;`
+- `pub fun ParseJsonEachRowInto(body: String, maxBytes: I64, out: List[String]) -> Result[I64,ClickHouseError]` — Parses a bounded ClickHouse `JSONEachRow` response body into `out` (clearing `out` first)
 - `pub fun ParseJsonEachRow(body: String, maxBytes: I64) -> Result[List[String],ClickHouseError]` — Parses a bounded ClickHouse `JSONEachRow` response body into validated JSON object strings.
+- `pub fun EncodeJsonEachRowBatchInto(rowsJson: List[String], useGzip: Bool, out: List[U8]) -> Result[Unit,ClickHouseError]` — Encodes `rowsJson` as newline-delimited `JSONEachRow` into `out` (clearing `out` first),
 - `pub fun EncodeJsonEachRowBatch(rowsJson: List[String], useGzip: Bool) -> Result[List[U8],ClickHouseError]` — Encodes `rowsJson` as newline-delimited `JSONEachRow`, optionally compressed with gzip.
-- `pub fun UnescapeTsvField(raw: Slice[U8]) -> Result[String,ClickHouseError]` — Unescapes a single ClickHouse TabSeparated field value.
-- `pub fun ParseTsvWithNamesAndTypes(body: String, maxBytes: I64) -> Result[ChResult,ClickHouseError]` — Parses a bounded ClickHouse `TabSeparatedWithNamesAndTypes` response into `ChResult`.
 - `pub fun ParseClickHouseError(status: I64, body: String) -> ClickHouseError` — Parses a ClickHouse HTTP error response into a structured `ClickHouseError`,
+- `pub fun ParseTsvWithNamesAndTypes(body: String, maxBytes: I64) -> Result[ChResult,ClickHouseError]` — Parses a bounded ClickHouse `TabSeparatedWithNamesAndTypes` response into `ChResult`.
+- `pub fun UnescapeTsvField(raw: Slice[U8]) -> Result[String,ClickHouseError]` — Unescapes a single ClickHouse TabSeparated field value.
+- `pub fun DecodeNativeBlockBody(data: Slice[U8], pos: I64, limits: NativeCodecLimits) -> Result[AnonPos(NativeBlock,I64),ClickHouseError]` — Decodes a ClickHouse Native `Data` block starting after the packet type varint,
+- `pub enum NativeColumn { UInt64(List[U64]) Int64(List[I64]) Float64(List[F64]) Str(List[String]) }` — Typed columnar payload inside a ClickHouse Native `Data` block.
+- `pub fun NativeColumn.TypeName(self) -> String` — Returns the ClickHouse column type name (`"UInt64"`, `"Int64"`, `"Float64"`, or `"String"`).
+- `pub fun NativeColumn.Len(self) -> I64` — Returns the number of elements in this column.
+- `pub struct NamedNativeColumn { pub name: String pub data: NativeColumn }` — Named column entry inside a `NativeBlock`.
+- `pub struct NativeBlock { pub tempTable: String pub isOverflow: Bool pub bucketNum: I32 pub columns: List[NamedNativeColumn] }` — ClickHouse Native TCP columnar `Data` block.
+- `pub fun EncodeNativeBlockPacketInto(packetType: U64, block: NativeBlock, out: List[U8]) -> Result[Unit,ClickHouseError]` — Encodes a ClickHouse Native `Data` block packet into `out` (clearing `out` first).
+- `pub fun EncodeNativeBlockPacket(packetType: U64, block: NativeBlock) -> Result[List[U8],ClickHouseError]` — Encodes a ClickHouse Native `Data` block packet (packetType = `NATIVE_SERVER_DATA` or `NATIVE_CLIENT_DATA`).
+- `pub struct ClientHello { pub clientName: String pub versionMajor: U64 pub versionMinor: U64 pub tcpProtocolVersion: U64 pub defaultDatabase: String pub username: String pub password: String }` — ClickHouse Native TCP `ClientHello` handshake packet.
+- `pub struct ServerHello { pub serverName: String pub versionMajor: U64 pub versionMinor: U64 pub tcpProtocolVersion: U64 pub timezone: String pub displayName: String pub versionPatch: U64 }` — ClickHouse Native TCP `ServerHello` handshake response packet.
+- `pub fun EncodeClientHello(hello: ClientHello) -> List[U8]` — Encodes a `ClientHello` packet (including leading `NATIVE_CLIENT_HELLO = 0` tag).
+- `pub fun DecodeClientHelloBody(data: Slice[U8], pos: I64, limits: NativeCodecLimits) -> Result[AnonPos(ClientHello,I64),ClickHouseError]` — Decodes a `ClientHello` packet body starting immediately after the packet type varint.
+- `pub fun EncodeServerHello(hello: ServerHello) -> List[U8]` — Encodes a `ServerHello` packet (including leading `NATIVE_SERVER_HELLO = 0` tag).
+- `pub fun DecodeServerHelloBody(data: Slice[U8], pos: I64, limits: NativeCodecLimits) -> Result[AnonPos(ServerHello,I64),ClickHouseError]` — Decodes a `ServerHello` body starting after the packet type varint.
+- `pub struct ClientQuery { pub queryId: String pub query: String pub initialUser: String pub initialAddress: String pub clientName: String pub versionMajor: U64 pub versionMinor: U64 pub tcpProtocolVersion: U64 pub stage: U64 pub compression: U64 }` — ClickHouse Native TCP `ClientQuery` execution request packet.
+- `pub fun EncodeClientQuery(q: ClientQuery) -> List[U8]` — Encodes a ClickHouse Native `ClientQuery` packet (including leading `NATIVE_CLIENT_QUERY = 1` tag).
+- `pub fun DecodeClientQueryBody(data: Slice[U8], pos: I64, limits: NativeCodecLimits) -> Result[AnonPos(ClientQuery,I64),ClickHouseError]` — Decodes a ClickHouse Native `ClientQuery` body starting after the packet type varint.
+- `pub struct ServerProgress { pub rows: U64 pub bytes: U64 pub totalRows: U64 pub writtenRows: U64 pub writtenBytes: U64 }` — ClickHouse Native TCP `Progress` packet.
+- `pub struct ServerException { pub code: I32 pub name: String pub message: String pub stackTrace: String pub hasNested: Bool }` — ClickHouse Native TCP `Exception` packet.
+- `pub enum ServerPacket { Hello(ServerHello) Data(NativeBlock) Exception(ServerException) Progress(ServerProgress) Pong EndOfStream }` — Unified decoded server packet from a ClickHouse Native TCP stream.
+- `pub fun EncodeServerProgress(p: ServerProgress) -> List[U8]` — Encodes a `ServerProgress` packet (including leading `NATIVE_SERVER_PROGRESS = 3` tag).
+- `pub fun EncodeServerException(ex: ServerException) -> List[U8]` — Encodes a `ServerException` packet (including leading `NATIVE_SERVER_EXCEPTION = 2` tag).
+- `pub fun EncodeServerEndOfStream() -> List[U8]` — Encodes a `ServerEndOfStream` packet (`[5]`).
+- `pub fun DecodeServerPacket(data: Slice[U8], pos: I64, limits: NativeCodecLimits) -> Result[AnonPos(ServerPacket,I64),ClickHouseError]` — Decodes one `ServerPacket` at byte offset `pos` from a ClickHouse Native TCP stream.
+- `pub const NATIVE_CLIENT_HELLO: U64` — Client packet type: initial client handshake.
+- `pub const NATIVE_CLIENT_QUERY: U64` — Client packet type: SQL query execution request.
+- `pub const NATIVE_CLIENT_DATA: U64` — Client packet type: columnar data block upload.
+- `pub const NATIVE_CLIENT_CANCEL: U64` — Client packet type: cancel in-flight query.
+- `pub const NATIVE_CLIENT_PING: U64` — Client packet type: keepalive ping.
+- `pub const NATIVE_SERVER_HELLO: U64` — Server packet type: server handshake metadata.
+- `pub const NATIVE_SERVER_DATA: U64` — Server packet type: columnar data block.
+- `pub const NATIVE_SERVER_EXCEPTION: U64` — Server packet type: server-side query/execution exception.
+- `pub const NATIVE_SERVER_PROGRESS: U64` — Server packet type: incremental query progress stats.
+- `pub const NATIVE_SERVER_PONG: U64` — Server packet type: keepalive pong.
+- `pub const NATIVE_SERVER_END_OF_STREAM: U64` — Server packet type: end of query result stream.
+- `pub const DEFAULT_NATIVE_PROTOCOL_REVISION: U64` — Default ClickHouse Native TCP protocol revision advertised by `ClientHello`.
+- `pub struct NativeCodecLimits { pub maxPacketBytes: I64 pub maxStringBytes: I64 pub maxColumns: I64 pub maxRows: I64 }` — Pre-allocation safety limits enforced while decoding ClickHouse Native TCP frames.
+- `pub fun NativeCodecLimits.Default() -> NativeCodecLimits` — Returns default ClickHouse Native codec safety budgets.
+- `pub fun NativeCodecLimits.Validate(self) -> Result[Unit,ClickHouseError]` — Validates that all configured limits are strictly positive.
+- `pub fun EncodeUvarint(out: List[U8], value: U64)` — Appends an unsigned LEB128 varint to `out`.
+- `pub fun DecodeUvarint(data: Slice[U8], pos: I64) -> Result[AnonPos(U64,I64),ClickHouseError]` — Decodes an unsigned LEB128 varint at `pos`, returning `.(value, nextPos)` with strict 10-byte cap.
+- `pub fun WriteChString(out: List[U8], s: String)` — Appends a ClickHouse LEB128 length-prefixed string to `out`.
+- `pub fun ReadChString(data: Slice[U8], pos: I64, limits: NativeCodecLimits) -> Result[AnonPos(String,I64),ClickHouseError]` — Reads a ClickHouse LEB128 length-prefixed string bounded by `limits.maxStringBytes`.
+- `pub enum StreamFormat { JsonEachRow TabSeparatedWithNamesAndTypes }` — Streaming format parsed by `StreamRows`.
+- `pub struct StreamRows { /* private fields */ }` — Incremental chunk-safe streaming row cursor for `JSONEachRow` and `TabSeparatedWithNamesAndTypes`.
+- `pub fun StreamRows.New(format: StreamFormat, maxLineBytes: I64, maxRows: I64) -> Result[StreamRows,ClickHouseError]` — Creates a new streaming row cursor enforcing `maxLineBytes` per line and `maxRows` total rows.
+- `pub fun StreamRows.Columns(self) -> List[String]` — Returns the parsed TSV column names (populated after header line 1 in TSV mode).
+- `pub fun StreamRows.Types(self) -> List[String]` — Returns the parsed TSV column types (populated after header line 2 in TSV mode).
+- `pub fun StreamRows.RowsDelivered(self) -> I64` — Returns the number of data rows delivered to callbacks so far.
+- `pub fun StreamRows.IsStopped(self) -> Bool` — Returns `true` if a callback requested early stop by returning `false`.
+- `pub fun StreamRows.Feed(var self, chunk: String, onRow: Func(String)->Result[Bool,ClickHouseError]) -> Result[I64,ClickHouseError]` — Feeds an arbitrary chunk of bytes into the streaming cursor, invoking `onRow` for each complete row.
+- `pub fun StreamRows.Finish(var self, onRow: Func(String)->Result[Bool,ClickHouseError]) -> Result[I64,ClickHouseError]` — Flushes any trailing unterminated row at EOF.
 - `pub const DEFAULT_MAX_RESPONSE_BYTES: I64` — Default maximum response body size in bytes (32 MiB).
 - `pub const DEFAULT_MAX_ROWS: I64` — Default maximum number of rows accepted when parsing a single response.
 - `pub const DEFAULT_MAX_COLUMNS: I64` — Default maximum number of columns accepted in a TSV response.
@@ -47,6 +118,7 @@ Pure-Lin ClickHouse HTTP client built on `grove.http` and `gzip`.
 - `pub fun ValidateBaseUrl(baseUrl: String) -> Result[Unit,ClickHouseError]` — Validates `baseUrl` strictly: only `http://` or `https://`, non-empty host, valid port,
 - `pub fun ValidateConfig(cfg: ClickHouseConfig) -> Result[Unit,ClickHouseError]` — Validates all fields of `ClickHouseConfig`.
 - `pub fun UrlEncodeComponent(s: String) -> String` — Percent-encodes a UTF-8 string according to RFC 3986 unreserved characters.
+- `pub fun BuildQueryUrlToBuilder(baseUrl: String, params: Map[String,String], readonly: Bool, sessionId: String, sb: StringBuilder) -> Result[Unit,ClickHouseError]` — Appends a ClickHouse query URL with validated `param_<name>=<encoded>` bindings,
 - `pub fun BuildQueryUrl(baseUrl: String, params: Map[String,String], readonly: Bool, sessionId: String) -> Result[String,ClickHouseError]` — Builds a ClickHouse query URL with validated `param_<name>=<encoded>` bindings,
 - `pub fun BuildInsertUrl(baseUrl: String, table: String, sessionId: String) -> Result[String,ClickHouseError]` — Builds a ClickHouse `INSERT INTO <table> FORMAT JSONEachRow` URL after validating `table`.
 - `pub fun BuildPingUrl(baseUrl: String) -> String` — Builds the ClickHouse `/ping` URL from `baseUrl`.

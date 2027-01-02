@@ -1,0 +1,140 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+@Test
+fun TestWireFastPathEdgeCases(t: ^testing.Test) {
+	// 1. Wide JSON objects (5..24 keys): unique passes, duplicate matching key #0 or key #4 fails.
+	let wideOk = #"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":"ok"}"# + "\n"
+	t.Assert(ParseJsonEachRow(wideOk, 4096).IsOk(), "7-key unique object must pass")
+	let wideDupEarly = #"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k0":9}"# + "\n"
+	match ParseJsonEachRow(wideDupEarly, 4096) {
+		.Ok(_) => t.Fail("wide duplicate key matching k0 must fail")
+		.Err(e) => t.Equal(e.KindName(), "Parse")
+	}
+	let wideDupLate = #"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k4":9}"# + "\n"
+	match ParseJsonEachRow(wideDupLate, 4096) {
+		.Ok(_) => t.Fail("wide duplicate key matching k4 must fail")
+		.Err(e) => t.Equal(e.KindName(), "Parse")
+	}
+
+	// 2. Multi-line JSON object in JSONEachRow must fail as Parse.
+	match ParseJsonEachRow(#"{\#n"a":1\#n}\#n"#, 4096) {
+		.Ok(_) => t.Fail("multi-line JSONEachRow object must fail")
+		.Err(e) => t.Equal(e.KindName(), "Parse")
+	}
+
+	// 3. TSV single-pass edge cases: 0, negative, float, scientific, \N, quotes, escapes, CRLF.
+	let tsv = "n\tf\ts\tb\r\nInt64\tNullable(Float64)\tString\tBool\r\n0\t-1.25e2\ta\"b\\tc\t0\r\n-7\t\\N\t\ttrue\r\n\r\n"
+	match ParseTsvWithNamesAndTypes(tsv, 4096) {
+		.Ok(res) => {
+			t.Equal(res.rowsJson.Len(), 2)
+			t.Equal(res.rowsJson[0], #"{"n":0,"f":-1.25e2,"s":"a\"b\tc","b":false}"#)
+			t.Equal(res.rowsJson[1], #"{"n":-7,"f":null,"s":"","b":true}"#)
+		}
+		.Err(e) => t.Fail("TSV edge cases failed: " + e.ToString())
+	}
+
+	// 4. BuildQueryUrlToBuilder parity at pLen = 8 (stack sort) and pLen = 10 (heap sort).
+	let p8 = Map[String, String].New()
+	var i: I64 = 7
+	for i >= 0 {
+		p8.Set("k" + i.ToString(), "v " + i.ToString())
+		i -= 1
+	}
+	let u8 = match BuildQueryUrl("http://127.0.0.1:8123", p8, false, "") {
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail("p8 BuildQueryUrl failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(
+		u8,
+		"http://127.0.0.1:8123/?param_k0=v%200&param_k1=v%201&param_k2=v%202&param_k3=v%203&param_k4=v%204&param_k5=v%205&param_k6=v%206&param_k7=v%207",
+	)
+
+	let p10 = Map[String, String].New()
+	i = 9
+	for i >= 0 {
+		p10.Set("p" + i.ToString(), i.ToString())
+		i -= 1
+	}
+	let u10 = match BuildQueryUrl("http://127.0.0.1:8123", p10, false, "") {
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail("p10 BuildQueryUrl failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(u10.Contains("?param_p0=0&param_p1=1&param_p2=2"), "p10 sorted order")
+	t.Assert(u10.EndsWith("&param_p8=8&param_p9=9"), "p10 tail sorted order")
+
+	// 5. Native String column: empty strings, multi-byte varint (>=128B), >256KiB non-arena fallback, maxStringBytes.
+	let limits = NativeCodecLimits.Default()
+	let emptyBlk = NativeBlock{ columns: [NamedNativeColumn{ name: "s"; data: .Str(["", "", ""]) }] }
+	let emptyPkt = match EncodeNativeBlockPacket(NATIVE_SERVER_DATA, emptyBlk) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("encode empty str block failed: " + e.ToString())
+			return
+		}
+	}
+	match DecodeServerPacket(emptyPkt.AsSlice(), 0, limits) {
+		.Ok(res) => {
+			match res.0 {
+				.Data(blk) => {
+					match blk.columns[0].data {
+						.Str(xs) => {
+							t.Equal(xs.Len(), 3)
+							t.Equal(xs[0], "")
+							t.Equal(xs[2], "")
+						}
+						_ => t.Fail("expected Str")
+					}
+				}
+				_ => t.Fail("expected Data")
+			}
+		}
+		.Err(e) => t.Fail("decode empty str block failed: " + e.ToString())
+	}
+
+	let longStr = "x".Repeat(150000)
+	let bigBlk = NativeBlock{
+		columns: [NamedNativeColumn{ name: "blob"; data: .Str([longStr, "", longStr]) }]
+	}
+	let bigPkt = match EncodeNativeBlockPacket(NATIVE_SERVER_DATA, bigBlk) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("encode big str block failed: " + e.ToString())
+			return
+		}
+	}
+	match DecodeServerPacket(bigPkt.AsSlice(), 0, limits) {
+		.Ok(res) => {
+			match res.0 {
+				.Data(blk) => {
+					match blk.columns[0].data {
+						.Str(xs) => {
+							t.Equal(xs.Len(), 3)
+							t.Equal(xs[0].Len(), 150000)
+							t.Equal(xs[1], "")
+							t.Equal(xs[2].Len(), 150000)
+						}
+						_ => t.Fail("expected Str")
+					}
+				}
+				_ => t.Fail("expected Data")
+			}
+		}
+		.Err(e) => t.Fail("decode big str block failed: " + e.ToString())
+	}
+
+	var tightStr = NativeCodecLimits.Default()
+	tightStr.maxStringBytes = 100
+	match DecodeServerPacket(bigPkt.AsSlice(), 0, tightStr) {
+		.Ok(_) => t.Fail("expected LimitExceeded for maxStringBytes")
+		.Err(e) => t.Equal(e.KindName(), "LimitExceeded")
+	}
+}

@@ -1,0 +1,374 @@
+//! Zero-allocation strict RFC 8259 JSON object validator (fast path for 0..4-key objects)
+//! for ClickHouse `JSONEachRow`.
+
+// Fast JSON validator status codes: >= 0 means OK (value is next byte offset).
+const JSON_FAST_OK: I64 = 0
+const JSON_FAST_INVALID: I64 = -1
+const JSON_FAST_DEPTH: I64 = -2
+const JSON_FAST_FALLBACK: I64 = -3
+const JSON_FAST_FORBIDDEN: I64 = -4
+
+// Whitespace scan modes for JsonSkipWsMode.
+const WS_ALLOW_ALL: I64 = 0
+const WS_STOP_LF: I64 = 1
+const WS_FORBID_CRLF: I64 = 2
+
+// 256-byte classification table for JSON strings:
+// 0 = safe ASCII char, 1 = '"', 2 = '\\', 3 = control (<0x20), 4 = non-ASCII (>=0x80).
+const JSON_STR_LUT: Slice[U8] = b"\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04"
+
+@Inline
+@NoGC
+fun JsonSkipWsMode(bs: Slice[U8], pos: I64, wsMode: I64) -> I64 {
+	let n = bs.Len()
+	if pos >= n || bs[pos] > b' ' {
+		return pos
+	}
+	var p = pos
+	for p < n {
+		let b = bs[p]
+		if b == b' ' || b == b'\t' {
+			p += 1
+		} else if b == b'\r' {
+			if wsMode == WS_FORBID_CRLF {
+				return JSON_FAST_FORBIDDEN
+			}
+			p += 1
+		} else if b == b'\n' {
+			if wsMode == WS_FORBID_CRLF {
+				return JSON_FAST_FORBIDDEN
+			}
+			if wsMode == WS_STOP_LF {
+				break
+			}
+			p += 1
+		} else {
+			break
+		}
+	}
+	p
+}
+
+/// Scans an unescaped ASCII JSON key starting at `bs[pos] == '"'`.
+/// Returns closing quote index (`>= 0`), or a negative `JSON_FAST_*` status code.
+@Inline
+@NoGC
+fun ScanFastJsonKey(bs: Slice[U8], pos: I64) -> I64 {
+	let n = bs.Len()
+	if pos >= n || bs[pos] != b'"' {
+		return JSON_FAST_INVALID
+	}
+	var p = pos + 1
+	for p < n && JSON_STR_LUT[bs[p] as I64] == 0u8 {
+		p += 1
+	}
+	if p >= n {
+		return JSON_FAST_INVALID
+	}
+	let cls = JSON_STR_LUT[bs[p] as I64]
+	if cls == 1u8 {
+		return p
+	}
+	if cls == 3u8 {
+		JSON_FAST_INVALID
+	} else {
+		JSON_FAST_FALLBACK
+	}
+}
+
+@Inline
+@NoGC
+fun IsValidSimpleJsonEscape(esc: U8) -> Bool {
+	esc == b'"' || esc == b'\\' || esc == b'/' || esc == b'b' || esc == b'f' || esc == b'n' ||
+		esc == b'r' || esc == b't'
+}
+
+/// Scans a JSON string value starting at `bs[pos] == '"'`.
+/// Returns index after closing quote (`>= 0`), or a negative `JSON_FAST_*` status code.
+@NoGC
+fun ScanFastJsonStringValue(bs: Slice[U8], pos: I64) -> I64 {
+	let n = bs.Len()
+	if pos >= n || bs[pos] != b'"' {
+		return JSON_FAST_INVALID
+	}
+	var p = pos + 1
+	for p < n {
+		for p < n && JSON_STR_LUT[bs[p] as I64] == 0u8 {
+			p += 1
+		}
+		if p >= n {
+			return JSON_FAST_INVALID
+		}
+		let cls = JSON_STR_LUT[bs[p] as I64]
+		if cls == 1u8 {
+			return p + 1
+		}
+		if cls == 3u8 {
+			return JSON_FAST_INVALID
+		}
+		if cls == 4u8 {
+			return JSON_FAST_FALLBACK
+		}
+		p += 1
+		if p >= n {
+			return JSON_FAST_INVALID
+		}
+		let esc = bs[p]
+		if IsValidSimpleJsonEscape(esc) {
+			p += 1
+		} else if esc == b'u' {
+			return JSON_FAST_FALLBACK
+		} else {
+			return JSON_FAST_INVALID
+		}
+	}
+	JSON_FAST_INVALID
+}
+
+@NoGC
+fun ScanFastJsonNumber(bs: Slice[U8], pos: I64) -> I64 {
+	let n = bs.Len()
+	var p = pos
+	if p < n && bs[p] == b'-' {
+		p += 1
+	}
+	if p >= n {
+		return JSON_FAST_INVALID
+	}
+	let d0 = bs[p]
+	if d0 == b'0' {
+		p += 1
+		if p < n && IsDigitByte(bs[p]) {
+			return JSON_FAST_INVALID
+		}
+	} else if d0 >= b'1' && d0 <= b'9' {
+		p += 1
+		for p < n && IsDigitByte(bs[p]) {
+			p += 1
+		}
+	} else {
+		return JSON_FAST_INVALID
+	}
+	if p < n && bs[p] == b'.' {
+		p += 1
+		if p >= n || !IsDigitByte(bs[p]) {
+			return JSON_FAST_INVALID
+		}
+		for p < n && IsDigitByte(bs[p]) {
+			p += 1
+		}
+	}
+	if p < n && (bs[p] == b'e' || bs[p] == b'E') {
+		p += 1
+		if p < n && (bs[p] == b'+' || bs[p] == b'-') {
+			p += 1
+		}
+		if p >= n || !IsDigitByte(bs[p]) {
+			return JSON_FAST_INVALID
+		}
+		let expStart = p
+		for p < n && IsDigitByte(bs[p]) {
+			p += 1
+		}
+		if p - expStart > 3 {
+			return JSON_FAST_FALLBACK
+		}
+	}
+	if p - pos > 30 { JSON_FAST_FALLBACK } else { p }
+}
+
+@NoGC
+fun ScanFastJsonArray(bs: Slice[U8], pos: I64, depth: I64, wsMode: I64) -> I64 {
+	if depth + 1 > DEFAULT_MAX_JSON_DEPTH {
+		return JSON_FAST_DEPTH
+	}
+	let n = bs.Len()
+	var cur = JsonSkipWsMode(bs, pos + 1, wsMode)
+	if cur < 0 || cur >= n {
+		return if cur < 0 { cur } else { JSON_FAST_INVALID }
+	}
+	if bs[cur] == b']' {
+		return cur + 1
+	}
+	for true {
+		let vr = ScanFastJsonValue(bs, cur, depth + 1, wsMode)
+		if vr < 0 {
+			return vr
+		}
+		cur = JsonSkipWsMode(bs, vr, wsMode)
+		if cur < 0 || cur >= n {
+			return if cur < 0 { cur } else { JSON_FAST_INVALID }
+		}
+		let sep = bs[cur]
+		if sep == b']' {
+			return cur + 1
+		}
+		if sep != b',' {
+			return JSON_FAST_INVALID
+		}
+		cur = JsonSkipWsMode(bs, cur + 1, wsMode)
+		if cur < 0 {
+			return cur
+		}
+	}
+	JSON_FAST_INVALID
+}
+
+@Inline
+@NoGC
+fun ScanFastJsonValue(bs: Slice[U8], pos: I64, depth: I64, wsMode: I64) -> I64 {
+	let n = bs.Len()
+	let p = JsonSkipWsMode(bs, pos, wsMode)
+	if p < 0 || p >= n {
+		return if p < 0 { p } else { JSON_FAST_INVALID }
+	}
+	let b = bs[p]
+	if b == b'"' {
+		return ScanFastJsonStringValue(bs, p)
+	}
+	if b == b'-' || IsDigitByte(b) {
+		return ScanFastJsonNumber(bs, p)
+	}
+	if b == b't' {
+		if p + 4 <= n && bs[p + 1] == b'r' && bs[p + 2] == b'u' && bs[p + 3] == b'e' {
+			return p + 4
+		}
+		return JSON_FAST_INVALID
+	}
+	if b == b'f' {
+		if p + 5 <= n && bs[p + 1] == b'a' && bs[p + 2] == b'l' && bs[p + 3] == b's' && bs[p + 4] == b'e' {
+			return p + 5
+		}
+		return JSON_FAST_INVALID
+	}
+	if b == b'n' {
+		if p + 4 <= n && bs[p + 1] == b'u' && bs[p + 2] == b'l' && bs[p + 3] == b'l' {
+			return p + 4
+		}
+		return JSON_FAST_INVALID
+	}
+	if b == b'{' {
+		return ScanFastJsonObject(bs, p, depth, wsMode)
+	}
+	if b == b'[' {
+		return ScanFastJsonArray(bs, p, depth, wsMode)
+	}
+	JSON_FAST_INVALID
+}
+
+@Inline
+@NoGC
+fun PackedKeyMatches(bs: Slice[U8], packed: U64, ks: I64, ke: I64) -> Bool {
+	let prevS = (packed >> 32u64) as I64
+	let prevE = (packed & 0xFFFFFFFFu64) as I64
+	let klen = ke - ks
+	if prevE - prevS != klen {
+		return false
+	}
+	if klen > 0 && bs[prevS] != bs[ks] {
+		return false
+	}
+	SliceRangesEqual(bs, prevS, prevE, ks, ke)
+}
+
+@NoGC
+fun ScanFastJsonObject(bs: Slice[U8], pos: I64, depth: I64, wsMode: I64) -> I64 {
+	if depth + 1 > DEFAULT_MAX_JSON_DEPTH {
+		return JSON_FAST_DEPTH
+	}
+	let n = bs.Len()
+	var cur = JsonSkipWsMode(bs, pos + 1, wsMode)
+	if cur < 0 || cur >= n {
+		return if cur < 0 { cur } else { JSON_FAST_INVALID }
+	}
+	if bs[cur] == b'}' {
+		return cur + 1
+	}
+	var k0: U64 = 0u64
+	var k1: U64 = 0u64
+	var k2: U64 = 0u64
+	var k3: U64 = 0u64
+	var keyCount: I64 = 0
+	for true {
+		let ke = ScanFastJsonKey(bs, cur)
+		if ke < 0 {
+			return ke
+		}
+		let ks = cur + 1
+		if keyCount > 0 && PackedKeyMatches(bs, k0, ks, ke) {
+			return JSON_FAST_INVALID
+		}
+		if keyCount > 1 && PackedKeyMatches(bs, k1, ks, ke) {
+			return JSON_FAST_INVALID
+		}
+		if keyCount > 2 && PackedKeyMatches(bs, k2, ks, ke) {
+			return JSON_FAST_INVALID
+		}
+		let packed = ((ks as U64) << 32u64) | ((ke as U64) & 0xFFFFFFFFu64)
+		if keyCount == 0 {
+			k0 = packed
+		} else if keyCount == 1 {
+			k1 = packed
+		} else if keyCount == 2 {
+			k2 = packed
+		} else {
+			k3 = packed
+		}
+		keyCount += 1
+
+		cur = JsonSkipWsMode(bs, ke + 1, wsMode)
+		if cur < 0 || cur >= n || bs[cur] != b':' {
+			return if cur < 0 { cur } else { JSON_FAST_INVALID }
+		}
+		let vr = ScanFastJsonValue(bs, cur + 1, depth + 1, wsMode)
+		if vr < 0 {
+			return vr
+		}
+		cur = JsonSkipWsMode(bs, vr, wsMode)
+		if cur < 0 || cur >= n {
+			return if cur < 0 { cur } else { JSON_FAST_INVALID }
+		}
+		let sep = bs[cur]
+		if sep == b'}' {
+			return cur + 1
+		}
+		if sep != b',' {
+			return JSON_FAST_INVALID
+		}
+		cur = JsonSkipWsMode(bs, cur + 1, wsMode)
+		if cur < 0 {
+			return cur
+		}
+		if keyCount == 4 {
+			return ScanFastJsonObjectWide(bs, cur, depth, wsMode, k0, k1, k2, k3)
+		}
+	}
+	JSON_FAST_INVALID
+}
+
+@NoGC
+fun FastValidateJsonObjectSliceMode(bs: Slice[U8], wsMode: I64) -> I64 {
+	let n = bs.Len()
+	let p = JsonSkipWsMode(bs, 0, wsMode)
+	if p < 0 || p >= n || bs[p] != b'{' {
+		return if p < 0 { p } else { JSON_FAST_INVALID }
+	}
+	let endPos = ScanFastJsonObject(bs, p, 0, wsMode)
+	if endPos < 0 {
+		return endPos
+	}
+	let tail = JsonSkipWsMode(bs, endPos, wsMode)
+	if tail < 0 {
+		return tail
+	}
+	if tail != n {
+		JSON_FAST_INVALID
+	} else {
+		JSON_FAST_OK
+	}
+}
+
+@NoGC
+fun FastValidateJsonObjectSlice(bs: Slice[U8]) -> I64 {
+	FastValidateJsonObjectSliceMode(bs, WS_ALLOW_ALL)
+}

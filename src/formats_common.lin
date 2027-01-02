@@ -1,0 +1,102 @@
+//! Shared Sans-IO byte-scanning helpers and `@Cold` error builders for ClickHouse format codecs.
+
+@Cold
+fun ErrFormatParse(msg: String) -> ClickHouseError {
+	ClickHouseError.New(.Parse, msg)
+}
+
+@Cold
+fun ErrFormatLimit(msg: String) -> ClickHouseError {
+	ClickHouseError.New(.LimitExceeded, msg)
+}
+
+@Cold
+fun ErrFormatConfig(msg: String) -> ClickHouseError {
+	ClickHouseError.New(.InvalidConfig, msg)
+}
+
+@Inline
+@NoGC
+fun IsWsByte(b: U8) -> Bool {
+	b <= b' ' && (b == b' ' || b == b'\t' || b == b'\r' || b == b'\n')
+}
+
+@Inline
+@NoGC
+fun IsDigitByte(b: U8) -> Bool {
+	b >= b'0' && b <= b'9'
+}
+
+@Inline
+@NoGC
+fun StripTrailingCr(bs: Slice[U8], start: I64, endExclusive: I64) -> I64 {
+	if endExclusive > start && bs[endExclusive - 1] == b'\r' {
+		endExclusive - 1
+	} else {
+		endExclusive
+	}
+}
+
+@NoGC
+fun TrimRange(bs: Slice[U8], start: I64, endExclusive: I64) -> struct(I64, I64) {
+	var s = start
+	var e = endExclusive
+	for s < e && IsWsByte(bs[s]) {
+		s += 1
+	}
+	for e > s && IsWsByte(bs[e - 1]) {
+		e -= 1
+	}
+	.(s, e)
+}
+
+@Inline
+@NoGC
+fun SliceRangesEqual(bs: Slice[U8], s1: I64, e1: I64, s2: I64, e2: I64) -> Bool {
+	let len = e1 - s1
+	if len != e2 - s2 {
+		return false
+	}
+	var i: I64 = 0
+	for i < len {
+		if bs[s1 + i] != bs[s2 + i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun SliceStartsWith(bs: Slice[U8], prefix: Slice[U8]) -> Bool {
+	let plen = prefix.Len()
+	if bs.Len() < plen {
+		return false
+	}
+	var i: I64 = 0
+	for i < plen {
+		if bs[i] != prefix[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun SliceEquals(bs: Slice[U8], target: Slice[U8]) -> Bool {
+	bs.Len() == target.Len() && SliceStartsWith(bs, target)
+}
+
+@NoGC
+fun FindNextNewline(bs: Slice[U8], start: I64) -> I64 {
+	let n = bs.Len()
+	var i = start
+	for i < n {
+		if bs[i] == b'\n' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}

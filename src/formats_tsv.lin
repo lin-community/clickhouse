@@ -1,0 +1,244 @@
+//! Sans-IO header and single-pass row parser for ClickHouse `TabSeparatedWithNamesAndTypes`.
+
+import std.strings
+
+fun SplitTsvHeaderLine(bs: Slice[U8], start: I64, endExclusive: I64) -> List[String] ! ClickHouseError {
+	let cols: List[String] = []
+	var cellStart = start
+	var i = start
+	for i <= endExclusive {
+		if i == endExclusive || bs[i] == b'\t' {
+			if cols.Len() >= DEFAULT_MAX_COLUMNS {
+				return .Err(ErrFormatLimit("TSV column count exceeds limit"))
+			}
+			let name = try UnescapeTsvField(bs[cellStart..i])
+			cols.Push(name)
+			cellStart = i + 1
+		}
+		i += 1
+	}
+	.Ok(cols)
+}
+
+fun BuildEscapedTsvColumnPrefixes(columns: List[String]) -> List[String] {
+	let colCount = columns.Len()
+	let ksb = StringBuilder.WithCapacity(colCount * 16 + 16)
+	let ends = List[I64].WithCapacity(colCount)
+	var ci: I64 = 0
+	for ci < colCount {
+		if ci > 0 {
+			ksb.AppendByte(b',')
+		}
+		AppendJsonEscapedSlice(ksb, columns[ci].Bytes())
+		ksb.AppendByte(b':')
+		ends.Push(ksb.Len())
+		ci += 1
+	}
+	let all = ksb.Build()
+	let escapedCols = List[String].WithCapacity(colCount)
+	var prev: I64 = 0
+	ci = 0
+	for ci < colCount {
+		let cur = ends[ci]
+		escapedCols.Push(all.Slice(prev, cur))
+		prev = cur
+		ci += 1
+	}
+	escapedCols
+}
+
+@Inline
+fun TryFastAppendTsvCell(allSb: StringBuilder, bs: Slice[U8], cur: I64, kind: U8) -> I64 {
+	let n = bs.Len()
+	if kind == TSV_COL_NUM && cur < n && bs[cur] >= b'1' && bs[cur] <= b'9' {
+		var j = cur + 1
+		for j < n && IsDigitByte(bs[j]) {
+			j += 1
+		}
+		if j == n || bs[j] == b'\t' || bs[j] == b'\n' || bs[j] == b'\r' {
+			allSb.AppendSlice(bs[cur..j])
+			return j
+		}
+		return -1
+	}
+	if kind == TSV_COL_STR {
+		var j = cur
+		for j < n {
+			let b = bs[j]
+			if b < 0x20u8 || b == b'\\' || b == b'"' {
+				break
+			}
+			j += 1
+		}
+		if j == n || bs[j] == b'\t' || bs[j] == b'\n' || bs[j] == b'\r' {
+			allSb.AppendByte(b'"')
+			allSb.AppendSlice(bs[cur..j])
+			allSb.AppendByte(b'"')
+			return j
+		}
+		return -1
+	}
+	if kind == TSV_COL_BOOL && cur < n && (bs[cur] == b'0' || bs[cur] == b'1') {
+		let next = cur + 1
+		if next == n || bs[next] == b'\t' || bs[next] == b'\n' || bs[next] == b'\r' {
+			allSb.Append(if bs[cur] == b'1' { "true" } else { "false" })
+			return next
+		}
+	}
+	-1
+}
+
+/// Parses one non-empty TSV data row starting at `pos` into `allSb` in a single pass,
+/// returning the byte index immediately after the row's terminating `\n` (or `n` at EOF).
+fun ParseOneTsvRow(
+	allSb: StringBuilder,
+	bs: Slice[U8],
+	pos: I64,
+	escapedCols: List[String],
+	colKinds: List[U8],
+) -> I64 ! ClickHouseError {
+	let n = bs.Len()
+	let colCount = escapedCols.Len()
+	allSb.AppendByte(b'{')
+	var cur = pos
+	var colIdx: I64 = 0
+	for true {
+		if colIdx >= colCount {
+			return .Err(ErrFormatParse("TSV row has more columns than header"))
+		}
+		allSb.Append(escapedCols[colIdx])
+		let kind = colKinds[colIdx]
+		let fastEnd = TryFastAppendTsvCell(allSb, bs, cur, kind)
+		if fastEnd >= 0 {
+			cur = fastEnd
+		} else {
+			let cellStart = cur
+			var j = cur
+			for j < n && bs[j] != b'\t' && bs[j] != b'\n' {
+				j += 1
+			}
+			let end = if j > cellStart && bs[j - 1] == b'\r' && (j == n || bs[j] == b'\n') {
+				j - 1
+			} else {
+				j
+			}
+			try AppendTsvCellJsonByKind(allSb, bs, cellStart, end, kind)
+			cur = j
+		}
+		colIdx += 1
+		if cur < n && bs[cur] == b'\t' {
+			cur += 1
+			continue
+		}
+		if cur < n && bs[cur] == b'\r' {
+			cur += 1
+		}
+		if cur < n && bs[cur] == b'\n' {
+			cur += 1
+		}
+		break
+	}
+	if colIdx != colCount {
+		return .Err(ErrFormatParse("TSV row has fewer columns than header"))
+	}
+	allSb.AppendByte(b'}')
+	.Ok(cur)
+}
+
+/// Parses a bounded ClickHouse `TabSeparatedWithNamesAndTypes` response into `ChResult`.
+/// Row values are converted into JSON object strings matching `columns` and `types`.
+pub fun ParseTsvWithNamesAndTypes(body: String, maxBytes: I64) -> ChResult ! ClickHouseError {
+	if maxBytes <= 0 {
+		return .Err(ErrFormatConfig("maxBytes must be > 0"))
+	}
+	let bs = body.Bytes()
+	let n = bs.Len()
+	if n > maxBytes {
+		return .Err(ErrFormatLimit("TSV response exceeds maxResponseBytes limit"))
+	}
+	if n == 0 {
+		return .Err(ErrFormatParse("empty TSV response: missing names and types headers"))
+	}
+
+	let nl1 = FindNextNewline(bs, 0)
+	if nl1 < 0 {
+		return .Err(ErrFormatParse("TSV response missing types header line"))
+	}
+	let line1End = StripTrailingCr(bs, 0, nl1)
+	if line1End == 0 {
+		return .Err(ErrFormatParse("TSV response has empty column names line"))
+	}
+	let columns = try SplitTsvHeaderLine(bs, 0, line1End)
+
+	let line2Start = nl1 + 1
+	let nl2Raw = FindNextNewline(bs, line2Start)
+	let nl2 = if nl2Raw < 0 { n } else { nl2Raw }
+	let line2End = StripTrailingCr(bs, line2Start, nl2)
+	if line2End == line2Start {
+		return .Err(ErrFormatParse("TSV response has empty column types line"))
+	}
+	let types = try SplitTsvHeaderLine(bs, line2Start, line2End)
+	let colCount = columns.Len()
+	if colCount != types.Len() {
+		return .Err(ErrFormatParse("TSV column names and types count mismatch"))
+	}
+
+	let colKinds = List[U8].WithCapacity(colCount)
+	var ci: I64 = 0
+	for ci < colCount {
+		colKinds.Push(ClassifyChColumnTypeSlice(types[ci].Bytes()))
+		ci += 1
+	}
+	let escapedCols = BuildEscapedTsvColumnPrefixes(columns)
+
+	var pos = if nl2 < n { nl2 + 1 } else { n }
+	let remBytes = n - pos
+	let estRows = if remBytes > 0 {
+		let e = remBytes / 16 + 1
+		if e > 4096 { 4096 } else { e }
+	} else {
+		0
+	}
+	var colPrefixBytes: I64 = 2
+	ci = 0
+	for ci < colCount {
+		colPrefixBytes += escapedCols[ci].Len()
+		ci += 1
+	}
+	let estJsonBytes = remBytes + estRows * (colPrefixBytes + 4) + 64
+	let allSb = StringBuilder.WithCapacity(if estJsonBytes > 262144 {
+		262144
+	} else {
+		estJsonBytes
+	})
+	let rowEnds = List[I64].WithCapacity(estRows)
+
+	for pos < n {
+		if bs[pos] == b'\n' {
+			pos += 1
+			continue
+		}
+		if bs[pos] == b'\r' && (pos + 1 == n || bs[pos + 1] == b'\n') {
+			pos += if pos + 1 < n { 2 } else { 1 }
+			continue
+		}
+		if rowEnds.Len() >= DEFAULT_MAX_ROWS {
+			return .Err(ErrFormatLimit("TSV row count exceeds limit"))
+		}
+		pos = try ParseOneTsvRow(allSb, bs, pos, escapedCols, colKinds)
+		rowEnds.Push(allSb.Len())
+	}
+
+	let allRows = allSb.Build()
+	let rowCount = rowEnds.Len()
+	let rowsJson = List[String].WithCapacity(rowCount)
+	var prevEnd: I64 = 0
+	var ri: I64 = 0
+	for ri < rowCount {
+		let curEnd = rowEnds[ri]
+		rowsJson.Push(allRows.Slice(prevEnd, curEnd))
+		prevEnd = curEnd
+		ri += 1
+	}
+	.Ok(ChResult{ columns: columns; types: types; rowsJson: rowsJson })
+}

@@ -1,0 +1,223 @@
+//! ClickHouse Native TCP wire protocol constants, safety limits, LEB128 varints,
+//! little-endian integer primitives, and length-prefixed string codecs.
+
+// --- ClickHouse Native TCP Packet Type IDs ---
+
+/// Client packet type: initial client handshake.
+pub const NATIVE_CLIENT_HELLO: U64 = 0u64
+
+/// Client packet type: SQL query execution request.
+pub const NATIVE_CLIENT_QUERY: U64 = 1u64
+
+/// Client packet type: columnar data block upload.
+pub const NATIVE_CLIENT_DATA: U64 = 2u64
+
+/// Client packet type: cancel in-flight query.
+pub const NATIVE_CLIENT_CANCEL: U64 = 3u64
+
+/// Client packet type: keepalive ping.
+pub const NATIVE_CLIENT_PING: U64 = 4u64
+
+/// Server packet type: server handshake metadata.
+pub const NATIVE_SERVER_HELLO: U64 = 0u64
+
+/// Server packet type: columnar data block.
+pub const NATIVE_SERVER_DATA: U64 = 1u64
+
+/// Server packet type: server-side query/execution exception.
+pub const NATIVE_SERVER_EXCEPTION: U64 = 2u64
+
+/// Server packet type: incremental query progress stats.
+pub const NATIVE_SERVER_PROGRESS: U64 = 3u64
+
+/// Server packet type: keepalive pong.
+pub const NATIVE_SERVER_PONG: U64 = 4u64
+
+/// Server packet type: end of query result stream.
+pub const NATIVE_SERVER_END_OF_STREAM: U64 = 5u64
+
+/// Default ClickHouse Native TCP protocol revision advertised by `ClientHello`.
+pub const DEFAULT_NATIVE_PROTOCOL_REVISION: U64 = 54451u64
+
+@Cold
+fun ErrNativeParse(msg: String) -> ClickHouseError {
+	ClickHouseError.New(.Parse, msg)
+}
+
+@Cold
+fun ErrNativeLimit(msg: String) -> ClickHouseError {
+	ClickHouseError.New(.LimitExceeded, msg)
+}
+
+@Cold
+fun ErrNativeConfig(msg: String) -> ClickHouseError {
+	ClickHouseError.New(.InvalidConfig, msg)
+}
+
+/// Pre-allocation safety limits enforced while decoding ClickHouse Native TCP frames.
+pub struct NativeCodecLimits {
+	pub maxPacketBytes: I64 = DEFAULT_MAX_RESPONSE_BYTES
+	pub maxStringBytes: I64 = 4194304
+	pub maxColumns: I64 = DEFAULT_MAX_COLUMNS
+	pub maxRows: I64 = DEFAULT_MAX_ROWS
+}
+
+def NativeCodecLimits {
+	/// Returns default ClickHouse Native codec safety budgets.
+	pub fun Default() -> NativeCodecLimits {
+		NativeCodecLimits{}
+	}
+
+	/// Validates that all configured limits are strictly positive.
+	pub fun Validate(self) -> Unit ! ClickHouseError {
+		if self.maxPacketBytes <= 0 || self.maxStringBytes <= 0 || self.maxColumns <= 0 || self.maxRows <= 0 {
+			return .Err(ErrNativeConfig("native codec limits must all be > 0"))
+		}
+		.Ok(.())
+	}
+}
+
+// --- LEB128 Varint & Little-Endian Primitives ---
+
+/// Appends an unsigned LEB128 varint to `out`.
+pub fun EncodeUvarint(out: List[U8], value: U64) {
+	if value < 0x80u64 {
+		out.Push(value as U8)
+		return
+	}
+	var v = value
+	for true {
+		if v < 0x80u64 {
+			out.Push(v as U8)
+			return
+		}
+		out.Push(((v & 0x7Fu64) | 0x80u64) as U8)
+		v = v >> 7
+	}
+}
+
+/// Decodes an unsigned LEB128 varint at `pos`, returning `.(value, nextPos)` with strict 10-byte cap.
+pub fun DecodeUvarint(data: Slice[U8], pos: I64) -> struct(U64, I64) ! ClickHouseError {
+	if pos < 0 || pos >= data.Len() {
+		return .Err(ErrNativeParse("native: unexpected EOF reading LEB128 varint"))
+	}
+	let first = data[pos]
+	if first < 0x80u8 {
+		return .Ok(.(first as U64, pos + 1))
+	}
+	var acc: U64 = (first & 0x7Fu8) as U64
+	var shift: U64 = 7u64
+	var i = pos + 1
+	var count: I64 = 1
+	for i < data.Len() && count < 10 {
+		let b = data[i] as U64
+		if count == 9 && b > 1u64 {
+			return .Err(ErrNativeParse("native: LEB128 varint overflows U64"))
+		}
+		acc = acc | ((b & 0x7Fu64) << shift)
+		i += 1
+		count += 1
+		if (b & 0x80u64) == 0u64 {
+			return .Ok(.(acc, i))
+		}
+		shift += 7u64
+	}
+	.Err(ErrNativeParse("native: truncated or oversized LEB128 varint"))
+}
+
+@Inline
+@NoGC
+fun PutU64LEAt(buf: Slice[U8], off: I64, v: U64) {
+	buf[off] = (v & 0xFFu64) as U8
+	buf[off + 1] = ((v >> 8u64) & 0xFFu64) as U8
+	buf[off + 2] = ((v >> 16u64) & 0xFFu64) as U8
+	buf[off + 3] = ((v >> 24u64) & 0xFFu64) as U8
+	buf[off + 4] = ((v >> 32u64) & 0xFFu64) as U8
+	buf[off + 5] = ((v >> 40u64) & 0xFFu64) as U8
+	buf[off + 6] = ((v >> 48u64) & 0xFFu64) as U8
+	buf[off + 7] = ((v >> 56u64) & 0xFFu64) as U8
+}
+
+@Inline
+@NoGC
+fun ReadU64LEAt(data: Slice[U8], off: I64) -> U64 {
+	let b0 = data[off] as U64
+	let b1 = data[off + 1] as U64
+	let b2 = data[off + 2] as U64
+	let b3 = data[off + 3] as U64
+	let b4 = data[off + 4] as U64
+	let b5 = data[off + 5] as U64
+	let b6 = data[off + 6] as U64
+	let b7 = data[off + 7] as U64
+	b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64) | (b4 << 32u64) | (b5 << 40u64) | (b6 << 48u64) | (b7 << 56u64)
+}
+
+fun WriteU32LE(out: List[U8], v: U32) {
+	var buf = Array[U8, 4].Zero()
+	buf[0] = (v & 0xFFu32) as U8
+	buf[1] = ((v >> 8u32) & 0xFFu32) as U8
+	buf[2] = ((v >> 16u32) & 0xFFu32) as U8
+	buf[3] = ((v >> 24u32) & 0xFFu32) as U8
+	out.AppendSlice(buf.AsSlice())
+}
+
+fun WriteU64LE(out: List[U8], v: U64) {
+	let buf = Array[U8, 8].Zero()
+	PutU64LEAt(buf.AsSlice(), 0, v)
+	out.AppendSlice(buf.AsSlice())
+}
+
+fun ReadU8Checked(data: Slice[U8], pos: I64) -> struct(U8, I64) ! ClickHouseError {
+	if pos < 0 || data.Len() - pos < 1 {
+		return .Err(ErrNativeParse("native: unexpected EOF reading U8"))
+	}
+	.Ok(.(data[pos], pos + 1))
+}
+
+fun ReadU32LEChecked(data: Slice[U8], pos: I64) -> struct(U32, I64) ! ClickHouseError {
+	if pos < 0 || data.Len() - pos < 4 {
+		return .Err(ErrNativeParse("native: unexpected EOF reading U32LE"))
+	}
+	let b0 = data[pos] as U32
+	let b1 = data[pos + 1] as U32
+	let b2 = data[pos + 2] as U32
+	let b3 = data[pos + 3] as U32
+	.Ok(.(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32), pos + 4))
+}
+
+fun ReadU64LEChecked(data: Slice[U8], pos: I64) -> struct(U64, I64) ! ClickHouseError {
+	if pos < 0 || data.Len() - pos < 8 {
+		return .Err(ErrNativeParse("native: unexpected EOF reading U64LE"))
+	}
+	.Ok(.(ReadU64LEAt(data, pos), pos + 8))
+}
+
+/// Appends a ClickHouse LEB128 length-prefixed string to `out`.
+pub fun WriteChString(out: List[U8], s: String) {
+	let slen = s.Len()
+	if slen < 128 {
+		out.Push(slen as U8)
+	} else {
+		EncodeUvarint(out, slen as U64)
+	}
+	if slen > 0 {
+		out.AppendSlice(s.Bytes())
+	}
+}
+
+/// Reads a ClickHouse LEB128 length-prefixed string bounded by `limits.maxStringBytes`.
+pub fun ReadChString(data: Slice[U8], pos: I64, limits: NativeCodecLimits) -> struct(String, I64) ! ClickHouseError {
+	let lp = try DecodeUvarint(data, pos)
+	if lp.0 > limits.maxStringBytes as U64 {
+		return .Err(ErrNativeLimit("native: string exceeds maxStringBytes"))
+	}
+	let slen = lp.0 as I64
+	let nextPos = lp.1
+	if slen < 0 || data.Len() - nextPos < slen {
+		return .Err(ErrNativeParse("native: truncated string payload"))
+	}
+	if slen == 0 {
+		return .Ok(.("", nextPos))
+	}
+	.Ok(.(String.FromBytes(data[nextPos..nextPos + slen]), nextPos + slen))
+}

@@ -19,10 +19,10 @@ Lightweight pure-Lin ClickHouse HTTP & Native TCP protocol client built on `grov
 
 ```toml
 [dependencies]
-"lin-community/clickhouse" = "0.1.5"
+"lin-community/clickhouse" = "0.1.7"
 ```
 
-Requires Lin `>=0.22.0-rc.1`. Dependencies: `lin-community/grove >= 0.7.0` (`features = ["http"]`), `lin-community/gzip >= 0.3.0`.
+Requires Lin `>=0.22.0`. Dependencies: `lin-community/grove >= 0.7.0` (`features = ["http"]`), `lin-community/gzip >= 0.3.0`.
 
 ## Quick Start
 
@@ -78,39 +78,39 @@ pub fun Main() -> I64 {
 - Native TCP wire codec (Sans-IO): `NativeCodecLimits`, `EncodeUvarint`, `DecodeUvarint`, `WriteChString`, `ReadChString`, `ClientHello`, `ServerHello`, `EncodeClientHello`, `DecodeClientHelloBody`, `EncodeServerHello`, `DecodeServerHelloBody`, `ClientQuery`, `EncodeClientQuery`, `DecodeClientQueryBody`, `NativeColumn`, `NamedNativeColumn`, `NativeBlock`, `EncodeNativeBlockPacket`, `EncodeNativeBlockPacketInto`, `DecodeNativeBlockBody`, `ServerProgress`, `ServerException`, `ServerPacket`, `EncodeServerProgress`, `EncodeServerException`, `EncodeServerEndOfStream`, `DecodeServerPacket`
 - Helpers (Sans-IO): `ValidateBaseUrl`, `ValidateConfig`, `ValidateTableName`, `ValidateParamName`, `ValidateHeaderSafe`, `NormalizeBaseUrl`, `UrlEncodeComponent`, `BuildQueryUrl`, `BuildQueryUrlToBuilder`, `BuildInsertUrl`, `BuildPingUrl`, `EnsureFormat`, `ParseClickHouseError`, `ParseJsonEachRow`, `ParseJsonEachRowInto`, `ParseTsvWithNamesAndTypes`, `EncodeJsonEachRowBatch`, `EncodeJsonEachRowBatchInto`
 
-## Benchmarks (`Lin 0.22.0-rc.1`, Apple M6 `aarch64-macos`, `samples=5, time=200ms`)
+## Benchmarks (`Lin 0.22.0`, Apple Silicon `aarch64-macos`, `--opt speed --time 100ms --samples 3`)
 
-Measured with `lin bench . --samples 5 --time 200ms`:
+Measured with `lin bench --opt speed --time 100ms --samples 3 --compare pre_opt .`:
 
-| Benchmark | `0.1.4` Baseline | `0.1.5` | Speedup | Throughput | Alloc / Op (`0.1.4` → `0.1.5`) |
+| Benchmark | `0.1.6` Baseline | `0.1.7` | Delta | Throughput | Alloc / Op (`0.1.6` → `0.1.7`) |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `BenchParseJsonEachRow1kInto` (reusable `List[String]`) | `2.0 ms` | **`273.8 us`** | **7.30x** | **`195.9 MB/s`** | `782.0 KB / 4010` → **`0 B / 0`** |
-| `BenchParseJsonEachRow1k` | `2.0 ms` | **`275.2 us`** | **7.27x** | **`194.9 MB/s`** | `782.0 KB / 4010` → **`41.2 KB / 3`** |
-| `BenchEncodeGzipBatch1k` | `3.2 ms` | **`1.4 ms`** | **2.29x** | **`38.7 MB/s`** | `1.4 MB / 4035` → **`643.0 KB / 33`** |
-| `BenchParseTsv1k` | `612.3 us` | **`300.5 us`** | **2.04x** | **`54.0 MB/s`** | `234.7 KB / 3037` → **`83.9 KB / 30`** |
-| `BenchBuildParamUrlToBuilder` (reusable `StringBuilder`) | `3.4 us` | **`1.9 us`** | **1.79x** | `-` | `1.0 KB / 20` → **`115 B / 2`** |
-| `BenchBuildParamUrl` | `3.4 us` | **`2.2 us`** | **1.55x** | `-` | `1.0 KB / 20` → **`402 B / 4`** |
-| `BenchEncodeJsonBatch1kRawInto` (`useGzip=false`, reusable `List[U8]`) | `-` | **`324.4 us`** | `-` | **`165.3 MB/s`** | **`0 B / 0`** |
-| `BenchNativeBlockEncode1kInto` (`1000` rows x 4 cols, reusable `List[U8]`) | `-` | **`106.8 us`** | `-` | **`280.7 MB/s`** | **`0 B / 0`** |
-| `BenchNativeBlockDecode1k` (`1000` rows x 4 cols) | `-` | **`182.8 us`** | `-` | **`164.0 MB/s`** | **`54.8 KB / 994`** |
+| `BenchParseJsonEachRow1k` | `362.7 us` | **`215.5 us`** | **-40.6%** | **`248.9 MB/s`** | `41.2 KB / 3` → **`41.2 KB / 3`** |
+| `BenchParseJsonEachRow1kInto` (reusable `List[String]`) | `354.6 us` | **`215.5 us`** | **-39.2%** | **`248.9 MB/s`** | `0 B / 0` → **`0 B / 0`** |
+| `BenchParseTsv1k` | `297.7 us` | **`246.3 us`** | **-17.3%** | **`65.9 MB/s`** | `83.9 KB / 30` → **`83.9 KB / 26`** |
+| `BenchEncodeGzipBatch1k` | `1.2 ms` | **`1.1 ms`** | **-10.1%** | **`50.0 MB/s`** | `259.0 KB / 33` → **`259.0 KB / 33`** |
+| `BenchEncodeJsonBatch1kRawInto` (`useGzip=false`, reusable `List[U8]`) | `398.4 us` | **`280.0 us`** | **-29.7%** | **`191.5 MB/s`** | `0 B / 0` → **`0 B / 0`** |
+| `BenchBuildParamUrl` | `2.1 us` | **`1.6 us`** | **-21.1%** | `-` | `406 B / 4` → **`296 B / 2`** |
+| `BenchBuildParamUrlToBuilder` (reusable `StringBuilder`) | `1.9 us` | **`1.4 us`** | **-24.0%** | `-` | `107 B / 2` → **`0 B / 0`** |
+| `BenchNativeBlockEncode1kInto` (`1000` rows x 4 cols, reusable `List[U8]`) | `113.5 us` | **`75.7 us`** | **-33.3%** | **`396.1 MB/s`** | `0 B / 0` → **`0 B / 0`** |
+| `BenchNativeBlockDecode1k` (`1000` rows x 4 cols) | `174.4 us` | **`105.1 us`** | **-39.8%** | **`285.4 MB/s`** | `55.2 KB / 1018` → **`47.5 KB / 15`** |
 
 ## Testing
 
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed .
 lin test --no-cache --race -v .
 ```
 
-Verified on `Lin 0.22.0-rc.1`: `12 passed` (`1.49s`) and `--race` `12 passed` (`1.80s`), `0 unsafe`, `pure: true`.
+Verified on `Lin 0.22.0`: `13 passed` (default, `--opt speed`, and `--race`), `0 unsafe`, `pure: true`.
 
 ## Known Limitations
 
-- Native TCP support provides pure Sans-IO wire codecs (`src/native_protocol.lin`); the managed socket transport uses the HTTP interface (`ClickHouseClient` / `ClusterClient`).
+- Native TCP support provides pure Sans-IO wire codecs (`src/native_wire.lin`, `src/native_block_enc.lin`, `src/native_block_dec.lin`, `src/native_packets.lin`); the managed socket transport uses the HTTP interface (`ClickHouseClient` / `ClusterClient`).
 - `QueryJsonEachRow` and `QueryTsv` buffer bounded responses up to `maxResponseBytes` in memory; use `StreamRows` for incremental chunk-by-chunk line processing.
-- In `src/client.lin`, `grove.http` is imported with alias `gh` to avoid module short-name collision with transitive `std.http`.
 
 ## License
 

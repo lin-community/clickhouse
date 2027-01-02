@@ -6,7 +6,7 @@ import grove.err
 import grove.http
 import std.strings
 
-const CLIENT_USER_AGENT: String = "lin-clickhouse/0.1.5"
+const CLIENT_USER_AGENT: String = "lin-clickhouse/0.1.7"
 
 /// Lightweight ClickHouse HTTP client supporting parameterized queries,
 /// bounded `JSONEachRow` / `TabSeparatedWithNamesAndTypes` parsing,
